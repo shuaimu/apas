@@ -23,6 +23,13 @@ export const metadata: Metadata = {
   formatDetection: {
     telephone: false,
   },
+  // Next.js 15 and later turn `appleWebApp.capable` into the standard
+  // `mobile-web-app-capable` tag only. iOS keys a Home Screen icon's
+  // full-screen mode on the Apple tag, so without it the icon opened with
+  // Safari's address bar.
+  other: {
+    "apple-mobile-web-app-capable": "yes",
+  },
 };
 
 export const viewport: Viewport = {
