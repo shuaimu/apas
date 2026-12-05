@@ -939,6 +939,29 @@ The APAS server and web UI are deployed on an LXC container:
   standard port 80 (`wss://apas.mpaxos.com/ws/web`) instead of the non-standard
   `:8080`, which mobile carriers/Wi-Fi block — that broke mobile entirely.
 
+  **Pages go to HTTPS; the API and WebSockets do not** (since 2026-12-05).
+  A GET or HEAD over plain HTTP on a Next.js location (`/`, `= /auth`,
+  `= /admin`, `= /share`) answers `301` to `https://apas.mpaxos.com`. The
+  reason: an iPhone Home Screen icon added from an `http://` page left its
+  scope at the first `https://` address and showed Safari's address bar.
+  `/ws/ /auth/ /admin/ /share/ /projects/ /cluster/ /mobile/ /health` still
+  answer over plain HTTP, because a CLI or daemon configured with `ws://`
+  uses them that way and does not follow redirects. Redirect them only after
+  every shipped CLI and daemon uses `wss://`. Add the same `if
+  ($apas_page_to_https)` line to any new page location.
+
+  The same release (web `20261205T165506Z`, version 26.12.2, built at
+  a26f13b, live since 17:13 UTC; nginx reloaded 17:13:44 UTC; backups under
+  `/opt/apas/backups/deploy-20261205T165506Z`, the previous nginx file
+  included) makes the layout also write `apple-mobile-web-app-capable`:
+  Next.js 15 and later write `appleWebApp.capable` only as the standard
+  `mobile-web-app-capable`. An icon added before this keeps opening with the
+  address bar: remove it and add it again from Safari over `https://`, with
+  "Open as Web App" on. Not checked on a real iPhone. The release also
+  patched development-only advisories that had failed the audit: cross-spawn
+  7.1.2, ws 8.23.1 and the `minimatch` override at 11.0.10, in both
+  lockfiles; the runtime graph was already clean.
+
   **A proxied `location /X/` shadows the page at `/X`.** nginx answers a
   request for a proxied prefix location *minus* its trailing slash with a 301
   that appends one. So `/share` was redirected to `/share/`, which then matched
