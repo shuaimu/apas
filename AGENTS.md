@@ -957,7 +957,7 @@ The APAS server and web UI are deployed on an LXC container:
   Next.js 15 and later write `appleWebApp.capable` only as the standard
   `mobile-web-app-capable`. An icon added before this keeps opening with the
   address bar: remove it and add it again from Safari over `https://`, with
-  "Open as Web App" on. Not checked on a real iPhone. The release also
+  "Open as Web App" on. The owner confirmed on 2026-12-05 that a re-added icon opens on an iPhone without the address bar. The release also
   patched development-only advisories that had failed the audit: cross-spawn
   7.1.2, ws 8.23.1 and the `minimatch` override at 11.0.10, in both
   lockfiles; the runtime graph was already clean.
