@@ -12,7 +12,9 @@
    iPad mini or an opened iPhone Duo, wider than 768 px, lays out as a phone,
    like useMobileLayout in lib/mobileLayout.ts. `sm:` (640 px) stays a plain
    width breakpoint: it is still within the phone layout. Declared in this
-   order so that `lg:` wins over `md:` and `xl:` over `lg:`, as before. */
+   order so that `lg:` wins over `md:` and `xl:` over `lg:`, as before.
+   Redefined, `max-lg:` sorts after `dark:` instead of before `sm:`; its one
+   use only hides, so nothing depends on that. */
 @custom-variant md {
   @media (width >= 48rem) {
     &:where(:root:not(.touch-layout) *) {

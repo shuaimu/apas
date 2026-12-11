@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { isTouchLayout } from "@/lib/mobileLayout";
 import { OverviewEmpty, OverviewNotice, OverviewSection } from "@/components/overview/OverviewElements";
 import type { LaunchProfile } from "@/components/PolicyEditor";
 import type { UsagePeriod } from "@/components/overview/UsagePeriodControl";
@@ -81,11 +82,13 @@ export function ProjectsView({
   // focus is hidden: bring the panel into view and give it focus. Going back
   // to the list gives focus to the row that was chosen. Beside the list the
   // panel is already in view and sticks there, and focus stays on the row.
+  // A phone or tablet never gets the wide layout, whatever its width
+  // (lib/touchLayout.ts), so there the panel always replaces the list.
   const previous = useRef<string | null>(selectedId);
   useEffect(() => {
     const was = previous.current;
     previous.current = selectedId;
-    if (window.matchMedia?.("(min-width: 1024px)").matches) return;
+    if (!isTouchLayout() && window.matchMedia?.("(min-width: 1024px)").matches) return;
     if (selectedId) {
       panel.current?.scrollIntoView?.({ block: "start" });
       panel.current?.focus({ preventScroll: true });

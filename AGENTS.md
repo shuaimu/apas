@@ -521,6 +521,26 @@ keeps a gray dot labeled "Not running on <host>" and is left out of the idle
 and waiting-agent lists: nobody can act on it until that machine runs the
 project again.
 
+### Phones and tablets get the mobile view
+
+Every iPhone, iPad, opened iPhone Duo and Android device gets the web app's
+mobile view at any width (owner, 2026-12-10). Width alone used to decide, so
+an iPad mini or an opened Duo, wider than 768 px, got the desktop layout. An
+inline script in `app/layout.tsx` (`lib/touchLayout.ts`) adds `touch-layout`
+to `<html>` before the first paint: an iPhone/iPad/Android user agent, a Mac
+user agent with more than one touch point (an iPad asking for desktop sites),
+or a coarse primary pointer. `useMobileLayout` (`lib/mobileLayout.ts`) and
+the `md:`, `lg:`, `xl:` and `max-lg:` variants, redefined in `globals.css`,
+follow the class; `sm:` stays a width breakpoint, and the 18 px base font
+stays for screens under 768 px. Desktops and touch-screen laptops keep the
+desktop layout, and a desktop window under 768 px still gets the mobile view.
+**A new width check must use `useMobileLayout` or `isTouchLayout`, not
+`innerWidth` or a bare `matchMedia` width query.** On an iPad the desktop-only
+parts (the Overview's Usage, Resource use and Allowed launch profiles, the
+summary drawer, the desktop lifecycle menu) are not reachable, by the same
+rule. Checked in headless Chromium with touch emulation, not on a real iPad
+or Duo.
+
 ## Project Structure
 
 ```
