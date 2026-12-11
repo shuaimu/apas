@@ -12,6 +12,7 @@ import { MobileSessionActivity } from "@/components/mobile/MobileSessionActivity
 import { useStore } from "@/lib/store";
 import { reloadWindow } from "@/lib/browserActions";
 import { clearAllSnapshots } from "@/lib/sessionCacheDb";
+import { useMobileLayout } from "@/lib/mobileLayout";
 import { Settings, Wifi, WifiOff, LogOut, Menu, X, RefreshCw, Trash2 } from "lucide-react";
 
 const MIN_SIDEBAR_WIDTH = 180;
@@ -77,30 +78,10 @@ function setGlobalSidebarWidth(width: number): void {
   localStorage.setItem(GLOBAL_SIDEBAR_WIDTH_KEY, width.toString());
 }
 
-function useMobileViewport(): boolean {
-  const [mobile, setMobile] = useState(false);
-
-  useEffect(() => {
-    const query = typeof window.matchMedia === "function"
-      ? window.matchMedia("(max-width: 767px)")
-      : null;
-    const update = () => setMobile(query ? query.matches : window.innerWidth < 768);
-    update();
-    if (query && typeof query.addEventListener === "function") {
-      query.addEventListener("change", update);
-      return () => query.removeEventListener("change", update);
-    }
-    window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
-  }, []);
-
-  return mobile;
-}
-
 export default function Home() {
   const router = useRouter();
   const { connected, connect, disconnect, sessionId, isAuthenticated, logout, token, userId, userEmail, serverVersion, cliClientId, cliClients, sessions, usageLimits, attachSession, listSessions, rebootDaemon, machines, machineListReceived, listMachines, projectForgets, setUserEmail, setClusterIdentity } = useStore();
-  const isMobileViewport = useMobileViewport();
+  const isMobileViewport = useMobileLayout();
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);

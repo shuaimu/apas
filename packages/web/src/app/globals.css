@@ -6,6 +6,43 @@
    keep working unchanged. */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Phones and tablets get the phone layout at any width (lib/touchLayout.ts):
+   an inline script marks a touch device with `.touch-layout` on <html> before
+   the first paint, and the desktop breakpoints do not apply under it. So an
+   iPad mini or an opened iPhone Duo, wider than 768 px, lays out as a phone,
+   like useMobileLayout in lib/mobileLayout.ts. `sm:` (640 px) stays a plain
+   width breakpoint: it is still within the phone layout. Declared in this
+   order so that `lg:` wins over `md:` and `xl:` over `lg:`, as before. */
+@custom-variant md {
+  @media (width >= 48rem) {
+    &:where(:root:not(.touch-layout) *) {
+      @slot;
+    }
+  }
+}
+@custom-variant lg {
+  @media (width >= 64rem) {
+    &:where(:root:not(.touch-layout) *) {
+      @slot;
+    }
+  }
+}
+@custom-variant xl {
+  @media (width >= 80rem) {
+    &:where(:root:not(.touch-layout) *) {
+      @slot;
+    }
+  }
+}
+@custom-variant max-lg {
+  @media (width < 64rem) {
+    @slot;
+  }
+  &:where(:root.touch-layout *) {
+    @slot;
+  }
+}
+
 :root {
   --background: #ffffff;
   --foreground: #171717;
@@ -157,7 +194,8 @@ header {
 }
 
 /* Fix for iOS Chrome not properly showing mobile tabs with Tailwind md:hidden */
-/* Force mobile tab bar to display on screens smaller than 768px */
+/* Force mobile tab bar to display wherever the phone layout applies: on
+   screens smaller than 768px, and on touch devices at any width. */
 @media screen and (max-width: 767px) {
   .mobile-tabs {
     display: flex !important;
@@ -184,6 +222,22 @@ header {
   html {
     font-size: 18px;
   }
+}
+
+/* The same layout rules on a touch device wider than 768px. The 18px base
+   font above stays for narrow screens only: a tablet-sized screen reads well
+   at the ordinary size. */
+:root.touch-layout .mobile-tabs {
+  display: flex !important;
+  flex-shrink: 0 !important;
+  min-height: 40px;
+}
+:root.touch-layout header {
+  min-height: 0;
+}
+:root.touch-layout main {
+  flex: 1 1 auto !important;
+  min-height: 0;
 }
 
 /* Toast slide-in from the right */

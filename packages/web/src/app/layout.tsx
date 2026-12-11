@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { Toaster } from "@/components/Toaster";
 import { JobConnection } from "@/components/jobs/JobConnection";
+import { TOUCH_LAYOUT_SCRIPT } from "@/lib/touchLayout";
 
 export const metadata: Metadata = {
   title: "APAS - Claude Code Remote",
@@ -47,6 +48,10 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body className="antialiased">
+        {/* Marks a phone or tablet before first paint, so it gets the phone
+            layout at any width (lib/touchLayout.ts); without it an iPad or
+            an opened iPhone Duo would paint the desktop layout first. */}
+        <script dangerouslySetInnerHTML={{ __html: TOUCH_LAYOUT_SCRIPT }} />
         {/* Applied before first paint. Without this the page renders in the
             default theme and then snaps to the chosen one on hydration, which
             is very visible on a dark theme. Inline and synchronous on purpose;

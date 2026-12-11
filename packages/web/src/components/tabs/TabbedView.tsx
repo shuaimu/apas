@@ -63,25 +63,7 @@ import { ProjectOpenNotice } from "./ProjectOpenNotice";
 import { TerminalViewToggle } from "./TerminalViewToggle";
 import { TerminalChatInput } from "./TerminalChatInput";
 import { PaneWorkSummaryDrawer } from "./PaneWorkSummaryDrawer";
-
-function useDesktopViewport(): boolean {
-  const [desktop, setDesktop] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 768 : false,
-  );
-  useEffect(() => {
-    if (typeof window.matchMedia !== "function") {
-      const updateFromWidth = () => setDesktop(window.innerWidth >= 768);
-      window.addEventListener("resize", updateFromWidth);
-      return () => window.removeEventListener("resize", updateFromWidth);
-    }
-    const query = window.matchMedia("(min-width: 768px)");
-    const update = () => setDesktop(query.matches);
-    update();
-    query.addEventListener?.("change", update);
-    return () => query.removeEventListener?.("change", update);
-  }, []);
-  return desktop;
-}
+import { useMobileLayout } from "@/lib/mobileLayout";
 
 /**
  * A terminal pane with its two controlled views. The active mode lives in
@@ -516,7 +498,7 @@ export function TabbedView({
   // Role drawer modal (Phase 2.1c). When set, edits role/goal/backstory.
   const [roleModalPaneId, setRoleModalPaneId] = useState<number | null>(null);
   const [summaryDrawerOpen, setSummaryDrawerOpen] = useState(false);
-  const isDesktopViewport = useDesktopViewport();
+  const isDesktopViewport = !useMobileLayout(true);
   // Determine effective tabs: use paneConfigs from server, or synthesize from observed messages
   const effectiveTabs = useMemo(() => {
     // PaneList (paneConfigs) is authoritative for pane mode. Mode hints

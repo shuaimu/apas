@@ -43,7 +43,8 @@
 .job-check, .job-files li, .job-timeline li { border-bottom: 1px solid #8b8b8b44; padding-bottom: 16px; }
 .jobs-app .jobs-skip { position: absolute; left: -10000px; top: 8px; z-index: 2; padding: 12px; background: var(--background); }
 .jobs-app .jobs-skip:focus { left: 12px; }
-@media (min-width: 768px) { .jobs-header { display: flex; justify-content: space-between; align-items: center; gap: 24px; } .jobs-main { padding-inline: 12px; } }
+/* Not on a touch device, which keeps the phone layout at any width (lib/touchLayout.ts). */
+@media (min-width: 768px) { :root:not(.touch-layout) .jobs-header { display: flex; justify-content: space-between; align-items: center; gap: 24px; } :root:not(.touch-layout) .jobs-main { padding-inline: 12px; } }
 @media (prefers-reduced-motion: reduce) { .jobs-app * { scroll-behavior: auto; } }
 .jobs-app.jobs-embedded { position: relative; inset: auto; top: auto; height: auto; flex: 1 1 0%; min-height: 0; width: 100%; padding-top: 0; }
 .jobs-embedded .jobs-main { padding-top: 12px; }
