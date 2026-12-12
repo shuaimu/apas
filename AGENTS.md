@@ -539,7 +539,13 @@ desktop layout, and a desktop window under 768 px still gets the mobile view.
 parts (the Overview's Usage, Resource use and Allowed launch profiles, the
 summary drawer, the desktop lifecycle menu) are not reachable, by the same
 rule. Checked in headless Chromium with touch emulation, not on a real iPad
-or Duo.
+or Duo. **Live since 2026-12-12 at 21:33 UTC**, web-only release
+`20261212T213202Z` (version 26.12.6, built at 92961cf); backups under
+`/opt/apas/backups/deploy-20261212T213202Z`. The server was not restarted.
+The three dependency graphs audited clean locally and the two npm graphs
+again on the host. Eleven addresses answered `200` with no redirect, 20
+referenced static assets `200`, and the served page and stylesheet carry the
+touch-layout script and rules.
 
 ## Project Structure
 
