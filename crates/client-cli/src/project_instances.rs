@@ -1151,6 +1151,7 @@ mod tests {
 
     fn pane(pane_id: u32, session_id: Uuid) -> PaneConfig {
         PaneConfig {
+            cli_task: None,
             pane_id,
             provider: shared::Provider::Codex,
             mode: shared::PaneMode::Interactive,

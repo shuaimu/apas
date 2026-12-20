@@ -2578,6 +2578,7 @@ mod pane_roster_tests {
 
     fn pane(pane_id: u32) -> shared::PaneConfig {
         shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider: shared::Provider::Claude,
             mode: shared::PaneMode::Interactive,

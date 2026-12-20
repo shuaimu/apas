@@ -24,6 +24,8 @@ use crate::session::pane_launches::{InstanceStartOutcome, InstanceStartWait};
 use crate::session::{AutopilotReceipt, CliRouteOutcome, InstanceAttachment};
 use crate::state::AppState;
 
+pub(super) mod pane_tasks;
+
 const SERVER_VERSION: &str = env!("APAS_SERVER_VERSION");
 
 fn is_read_only_message(message: &WebToServer) -> bool {
@@ -315,6 +317,7 @@ fn infer_panes_from_messages(
                 _ => (shared::PaneMode::Interactive, format!("Tab {}", pane_id)),
             };
             shared::PaneConfig {
+                cli_task: None,
                 pane_id,
                 provider: shared::Provider::Claude,
                 mode,
@@ -3275,6 +3278,7 @@ impl NewPaneSpec {
         hostname: Option<String>,
     ) -> shared::PaneConfig {
         shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider: self.provider,
             mode: self.mode.clone(),
@@ -4144,6 +4148,7 @@ mod retired_launch_authorization_tests {
 
     fn pane(pane_id: u32, provider: shared::Provider, managed: bool) -> shared::PaneConfig {
         shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider,
             mode: shared::PaneMode::Interactive,

@@ -694,6 +694,17 @@ impl SessionManager {
             .map(|entry| entry.snapshot())
     }
 
+    /// Identity and liveness without copying the scrollback on every task poll.
+    pub(crate) fn terminal_identity(
+        &self,
+        session_id: Uuid,
+        pane_id: u32,
+    ) -> Option<(Option<Uuid>, TerminalLifecycle)> {
+        self.terminal_states
+            .get(&(session_id, pane_id))
+            .map(|entry| (entry.instance_id, entry.lifecycle))
+    }
+
     /// Drop a terminal pane's scrollback. Called when the pane is removed
     /// so a later pane reusing the id can't inherit stale frames.
     pub fn clear_terminal_scrollback(&self, session_id: &Uuid, pane_id: u32) {
@@ -3321,6 +3332,7 @@ mod pane_roster_pruning_tests {
 
     fn pane(pane_id: u32) -> PaneConfig {
         PaneConfig {
+            cli_task: None,
             pane_id,
             provider: shared::Provider::Claude,
             mode: shared::PaneMode::Interactive,
@@ -3570,6 +3582,7 @@ mod tests {
 
     fn test_pane_config(pane_id: u32) -> PaneConfig {
         PaneConfig {
+            cli_task: None,
             pane_id,
             provider: Provider::Claude,
             mode: shared::PaneMode::Interactive,

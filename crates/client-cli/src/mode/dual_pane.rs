@@ -5,6 +5,8 @@
 //!
 //! Users can create and close tabs dynamically from both TUI and web UI.
 
+mod pane_tasks;
+
 use anyhow::Result;
 use base64::Engine as _;
 use shared::{
@@ -2253,6 +2255,7 @@ type PaneStopRequests = Arc<Mutex<HashMap<u32, Arc<AtomicBool>>>>;
 /// Per-pane metadata: mode/provider/prompt/model/effort, optional min interval, and child process handle.
 #[derive(Clone)]
 struct PaneMeta {
+    cli_task: Option<Box<shared::PaneTaskBinding>>,
     mode: shared::PaneMode,
     provider: shared::Provider,
     label: String,
@@ -2355,6 +2358,7 @@ type RestoredTab = (
     bool,                   // manual_mode from .apas (v3.2)
     bool,                   // managed from .apas (v3.5)
     shared::PaneKind,       // Agent vs pty-hosted Terminal
+    Option<Box<shared::PaneTaskBinding>>,
 );
 
 /// The tabs a runtime restores from `panes`, in pane id order.
@@ -2385,6 +2389,7 @@ fn restored_tabs(panes: &[shared::PaneConfig], legacy_deadloop_paused: bool) -> 
                 pane.manual_mode,
                 pane.managed,
                 pane.kind,
+                pane.cli_task.clone(),
             )
         })
         .collect();
@@ -2473,6 +2478,7 @@ fn build_agent_switch_respawn_event(
     managed: bool,
 ) -> TuiEvent {
     TuiEvent::AddTabWithConfig {
+        cli_task: None,
         pane_id,
         label,
         claude_session_id,
@@ -2505,6 +2511,9 @@ fn build_pane_reboot_events(
             cleanup_action: None,
         },
         TuiEvent::AddTabWithConfig {
+            // An explicit reboot replaces the terminal. Its predecessor's
+            // task ID cannot be used to control the replacement.
+            cli_task: None,
             pane_id,
             label: meta.label.clone(),
             claude_session_id: prior_session_id.unwrap_or_else(Uuid::new_v4),
@@ -3457,12 +3466,14 @@ async fn run_inner(
             tab_manual_mode,
             tab_managed,
             tab_kind,
+            tab_task,
         ) in &tabs_to_restore
         {
             let child_proc: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
             metas.insert(
                 *pane_id,
                 PaneMeta {
+                    cli_task: tab_task.clone(),
                     kind: *tab_kind,
                     mode: mode.clone(),
                     provider: *provider,
@@ -3700,7 +3711,7 @@ async fn run_inner(
     };
 
     // Send initial messages for restored panes.
-    for (pane_id, _, label, mode, _, _, _, _, _, _, _, _, _, _, _, _, _, _) in &tabs_to_restore {
+    for (pane_id, _, label, mode, ..) in &tabs_to_restore {
         let init_text = if *mode == shared::PaneMode::Deadloop {
             LEGACY_BOT_RETIRED.to_string()
         } else if *pane_id == shared::PANE_ID_INTERACTIVE && *mode == shared::PaneMode::Interactive
@@ -3972,6 +3983,7 @@ async fn run_inner(
     // Poll from a transcript cursor so appended records are not replayed.
     {
         let server_tx_for_turns = server_tx.clone();
+        let events_for_turns = event_tx.clone();
         let terminal_questions_for_turns = terminal_questions.clone();
         let shutdown_for_turns = shutdown.clone();
         let project_for_turns = std::path::PathBuf::from(working_dir_str.clone());
@@ -4009,7 +4021,8 @@ async fn run_inner(
             // Once a process-owned codex rollout is found, keep following it
             // through brief descriptor gaps. A newly observed open user
             // rollout replaces it when the TUI resumes or forks a session.
-            let mut codex_paths: HashMap<u32, std::path::PathBuf> = HashMap::new();
+            // A new PTY can reuse a closed tab's number, never its rollout.
+            let mut codex_paths = HashMap::<(u32, Option<Uuid>), PathBuf>::new();
             // Activity survives chat-cursor baselining and is reasserted after
             // reconnect. Pi/OMP snapshots also retain unchanged parsed history.
             let mut provider_activities: HashMap<u32, (TranscriptActivity, u64)> = HashMap::new();
@@ -4040,6 +4053,8 @@ async fn run_inner(
                     Option<String>,
                     Option<i32>,
                     Option<shared::TerminalLifecycle>,
+                    Option<Uuid>,
+                    Option<Box<shared::PaneTaskBinding>>,
                 )> = {
                     let Ok(metas) = metas_for_turns.lock() else {
                         continue;
@@ -4063,11 +4078,18 @@ async fn run_inner(
                                 m.worktree_path.clone(),
                                 process_group_id,
                                 runtime.map(TerminalRuntimeHandle::lifecycle),
+                                runtime.map(TerminalRuntimeHandle::instance_id),
+                                m.cli_task.clone(),
                             ))
                         })
                         .collect()
                 };
                 pi_readers.retain(|id, _| panes.iter().any(|(pane_id, ..)| pane_id == id));
+                codex_paths.retain(|(id, instance), _| {
+                    panes.iter().any(|(pane, provider, _, _, _, _, pty, _)| {
+                        pane == id && *provider == Provider::Codex && pty == instance
+                    })
+                });
                 omp_questions.retain(|id, _| panes.iter().any(|(pane_id, ..)| pane_id == id));
                 autopilot_relays.retain(|id, _| {
                     panes
@@ -4085,7 +4107,7 @@ async fn run_inner(
                 #[cfg(target_os = "linux")]
                 if let Some(home) = home.as_deref() {
                     let mut daemon_panes = HashMap::new();
-                    for (_, provider, _, worktree, group, _) in &panes {
+                    for (_, provider, _, worktree, group, ..) in &panes {
                         let (Provider::Codex, Some(group)) = (provider, group) else {
                             continue;
                         };
@@ -4108,7 +4130,7 @@ async fn run_inner(
                             }
                         }
                         Err(error) => {
-                            for (pane_id, provider, _, _, group, _) in &panes {
+                            for (pane_id, provider, _, _, group, ..) in &panes {
                                 if *provider == Provider::Codex
                                     && group.is_some_and(|group| daemon_panes.contains_key(&group))
                                 {
@@ -4125,11 +4147,37 @@ async fn run_inner(
                 }
 
                 let mut recorded_panes: Option<Vec<shared::PaneConfig>> = None;
-                for (pane_id, provider, mut conv_id, worktree_path, process_group_id, lifecycle) in
-                    panes
+                for (
+                    pane_id,
+                    provider,
+                    mut conv_id,
+                    worktree_path,
+                    process_group_id,
+                    lifecycle,
+                    instance_id,
+                    cli_task,
+                ) in panes
                 {
                     let connection_generation =
                         connection_generation_for_turns.load(Ordering::SeqCst);
+                    if let Some(binding) = cli_task.as_deref() {
+                        if lifecycle == Some(shared::TerminalLifecycle::Exited) {
+                            let mut failure = shared::PaneTaskUpdate::failed(
+                                binding.task_id,
+                                binding.turn,
+                                "The terminal exited before confirming a final reply",
+                            );
+                            failure.instance_id = instance_id;
+                            store_for_turns.tasks.publish(
+                                &server_tx_for_turns,
+                                session_id,
+                                pane_id,
+                                connection_generation,
+                                failure,
+                                None,
+                            );
+                        }
+                    }
                     let omp_report = if provider == Provider::Omp {
                         crate::omp_activity::reported_activity(
                             session_id,
@@ -4214,6 +4262,7 @@ async fn run_inner(
                     let transcript_cwd =
                         terminal_transcript_cwd(&project_for_turns, worktree_path.as_deref());
                     let mut provider_activity = None;
+                    let mut task_source = None;
                     let mut question_changed_status = false;
                     let (source, turns, verified_codex_session_id): (
                         String,
@@ -4235,9 +4284,9 @@ async fn run_inner(
                             };
 
                             let (path, process_owned) = if let Some(path) = process_path {
-                                codex_paths.insert(pane_id, path.clone());
+                                codex_paths.insert((pane_id, instance_id), path.clone());
                                 (path, true)
-                            } else if let Some(path) = codex_paths.get(&pane_id) {
+                            } else if let Some(path) = codex_paths.get(&(pane_id, instance_id)) {
                                 // Native descriptors and managed-daemon
                                 // listener matches both prove TUI ownership.
                                 // Retain that proof through temporary gaps.
@@ -4258,19 +4307,22 @@ async fn run_inner(
                                     ) else {
                                         continue;
                                     };
-                                    codex_paths.insert(pane_id, path.clone());
+                                    codex_paths.insert((pane_id, instance_id), path.clone());
                                     (path, false)
                                 }
                             };
                             let verified_session_id = process_owned
                                 .then(|| crate::transcript::codex_rollout_session_id(&path))
                                 .flatten();
-                            let Ok((turns, working)) =
-                                crate::transcript::read_codex_snapshot(&path, pane_id)
+                            let Ok(snapshot) =
+                                crate::transcript::read_terminal_transcript(&path, pane_id, true)
                             else {
                                 continue;
                             };
-                            provider_activity = working.map(|working| {
+                            if cli_task.is_some() && verified_session_id.is_some() {
+                                task_source = Some((path.clone(), snapshot.end));
+                            }
+                            provider_activity = snapshot.working.map(|working| {
                                 if working {
                                     TranscriptActivity::Working
                                 } else {
@@ -4279,7 +4331,7 @@ async fn run_inner(
                             });
                             (
                                 format!("codex:{}", path.display()),
-                                Cow::Owned(turns),
+                                Cow::Owned(snapshot.turns),
                                 verified_session_id,
                             )
                         }
@@ -4396,7 +4448,7 @@ async fn run_inner(
                             } else {
                                 watch.idle_polls += 1;
                             }
-                            if watch.idle_polls >= CLAUDE_SWITCH_IDLE_POLLS {
+                            if cli_task.is_none() && watch.idle_polls >= CLAUDE_SWITCH_IDLE_POLLS {
                                 // Read `.apas` at most once per poll, and only
                                 // when some pane needs it: it names the panes
                                 // of every machine sharing this directory.
@@ -4422,13 +4474,23 @@ async fn run_inner(
                                 }
                             }
                             let path = watch.path.clone();
-                            let Ok(turns) = crate::transcript::read_turns(&path, pane_id, false)
+                            let Ok(snapshot) =
+                                crate::transcript::read_terminal_transcript(&path, pane_id, false)
                             else {
                                 continue;
                             };
+                            if cli_task.is_some()
+                                && path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .and_then(|s| Uuid::parse_str(s).ok())
+                                    == Some(conv_id)
+                            {
+                                task_source = Some((path.clone(), snapshot.end));
+                            }
                             (
                                 format!("claude:{}", path.display()),
-                                Cow::Owned(turns),
+                                Cow::Owned(snapshot.turns),
                                 None,
                             )
                         }
@@ -4525,6 +4587,25 @@ async fn run_inner(
                         }
                     }
 
+                    if let (Some(binding), Some(instance), Some((path, end))) =
+                        (cli_task.as_deref(), instance_id, task_source)
+                    {
+                        if lifecycle == Some(shared::TerminalLifecycle::Running) {
+                            store_for_turns.tasks.observe(
+                                &server_tx_for_turns,
+                                &events_for_turns,
+                                session_id,
+                                pane_id,
+                                connection_generation,
+                                binding,
+                                conv_id,
+                                instance,
+                                &turns,
+                                end,
+                                path,
+                            );
+                        }
+                    }
                     let completion_count = turns.iter().filter(|turn| turn.completes_work).count();
                     let restored_at_start = startup_terminal_panes.contains(&pane_id);
                     let (tracked_source, cursor) = seen.entry(pane_id).or_insert_with(|| {
@@ -4780,6 +4861,7 @@ fn off_runtime<R>(work: impl FnOnce() -> R) -> R {
 /// project and, on a shared home, would have erased every machine's panes.
 #[derive(Clone)]
 struct ProjectStore {
+    tasks: pane_tasks::Reports,
     dir: PathBuf,
     /// The project's id, which is also its session id.
     project_id: Uuid,
@@ -4801,6 +4883,7 @@ impl ProjectStore {
         Self {
             dir: dir.to_path_buf(),
             project_id: metadata.id,
+            tasks: Default::default(),
             owner,
             last_read: Arc::new(Mutex::new(LastRead {
                 metadata,
@@ -4966,6 +5049,9 @@ fn save_pane_configs(
                     shared::PaneKind::Agent,
                 ));
             shared::PaneConfig {
+                cli_task: pane_metas
+                    .get(&pane_id)
+                    .and_then(|meta| meta.cli_task.clone()),
                 pane_id,
                 provider,
                 mode,
@@ -5205,6 +5291,39 @@ fn handle_tui_events(
                     report_omp_reboot(&output_tx, &server_tx, session_id, pane_id, text);
                 }
             }
+            Ok(TuiEvent::ControlPaneTask { pane_id, control }) => {
+                if let Err(error) = store.tasks.control(
+                    &store,
+                    pane_id,
+                    &control,
+                    &pane_metas,
+                    &pane_sessions,
+                    &terminal_panes,
+                    &server_tx,
+                    || {
+                        announce_and_persist_panes(
+                            &server_tx,
+                            &store,
+                            &pane_metas,
+                            &input_channels,
+                            &pane_sessions,
+                            &pane_pauses,
+                            &pane_stop_requests,
+                        )
+                    },
+                ) {
+                    pane_tasks::send(
+                        &server_tx,
+                        session_id,
+                        pane_id,
+                        shared::PaneTaskUpdate::failed(
+                            control.task_id,
+                            control.turn,
+                            format!("{error:#}"),
+                        ),
+                    );
+                }
+            }
             Ok(TuiEvent::AddTab) => {
                 // The local "+" path follows the same retirement rule as the
                 // web: ordinary new work opens Claude's real terminal TUI.
@@ -5224,6 +5343,7 @@ fn handle_tui_events(
                     continue;
                 };
                 let _ = event_tx.send(TuiEvent::AddTabWithConfig {
+                    cli_task: None,
                     pane_id,
                     label: format!("Claude {}", pane_id),
                     claude_session_id: Uuid::new_v4(),
@@ -5245,6 +5365,7 @@ fn handle_tui_events(
                 });
             }
             Ok(TuiEvent::AddTabWithConfig {
+                cli_task,
                 pane_id,
                 label: requested_label,
                 claude_session_id,
@@ -5282,6 +5403,27 @@ fn handle_tui_events(
                     });
                     continue;
                 }
+                if let Some(binding) = cli_task.as_deref().filter(|_| !try_resume_first) {
+                    let launch =
+                        pane_tasks::validate_launch(binding, provider, initial_input.as_deref());
+                    let refusal = if pane_metas.lock().unwrap().contains_key(&pane_id) {
+                        Some("The allocated tab ID is already in use".to_string())
+                    } else if !kind.is_terminal()
+                        || !shared::tab_type_allowed(
+                            &store.read().disallowed_tab_types,
+                            kind,
+                            provider,
+                        )
+                    {
+                        Some("The project does not allow this terminal type".to_string())
+                    } else {
+                        launch.err().map(|error| error.to_string())
+                    };
+                    if let Some(reason) = refusal {
+                        pane_tasks::fail(&server_tx, session_id, pane_id, binding, reason);
+                        continue;
+                    }
+                }
                 // Last-line launch enforcement. This applies equally to
                 // server requests and direct TUI events, and fails closed
                 // until the server's effective policy has arrived. Only the
@@ -5296,6 +5438,10 @@ fn handle_tui_events(
                 ) {
                     let denied = shared::launch_profile_key(kind, provider, model.as_deref());
                     tracing::warn!(pane_id, %denied, "AddPane refused by cluster policy");
+                    if let Some(binding) = cli_task.as_deref() {
+                        pane_tasks::fail(&server_tx, session_id, pane_id, binding,
+                            format!("Launch profile {denied} is unavailable under the current cluster policy"));
+                    }
                     let _ = output_tx.send(PaneOutput {
                         text: format!(
                             "[New tab refused — launch profile {} is unavailable under the current cluster policy]",
@@ -5326,6 +5472,7 @@ fn handle_tui_events(
                     metas.insert(
                         pane_id,
                         PaneMeta {
+                            cli_task: cli_task.clone(),
                             kind,
                             mode: mode.clone(),
                             provider: provider.clone(),
@@ -5412,6 +5559,15 @@ fn handle_tui_events(
                             try_resume_first,
                             initial_input.as_deref(),
                         ) {
+                            if let Some(binding) = cli_task.as_deref() {
+                                pane_tasks::fail(
+                                    &server_tx,
+                                    session_id,
+                                    pane_id,
+                                    binding,
+                                    err.clone(),
+                                );
+                            }
                             // Logged and shown locally used to be all: the
                             // tab then sat in the web with no terminal state.
                             report_terminal_launch_failure(
@@ -5552,6 +5708,21 @@ fn handle_tui_events(
                     continue;
                 }
                 pending_omp_reboots.remove(&pane_id);
+                store.tasks.forget(pane_id);
+                let closed_task = pane_metas
+                    .lock()
+                    .unwrap()
+                    .get(&pane_id)
+                    .and_then(|meta| meta.cli_task.clone());
+                if let Some(binding) = closed_task {
+                    pane_tasks::fail(
+                        &server_tx,
+                        session_id,
+                        pane_id,
+                        &binding,
+                        "The task tab was closed",
+                    );
+                }
                 // Remove input channel (causes interactive session thread to exit)
                 {
                     let mut channels = input_channels.lock().unwrap();
@@ -5697,6 +5868,7 @@ fn build_pane_list(
             .map(|f| f.load(Ordering::SeqCst))
             .unwrap_or(false);
         panes.push(shared::PaneConfig {
+            cli_task: meta.cli_task.clone(),
             pane_id,
             provider: meta.provider.clone(),
             mode: meta.mode.clone(),
@@ -5726,6 +5898,7 @@ fn build_pane_list(
         if !metas.contains_key(&pane_id) {
             let claude_sid = ps.get(&pane_id).copied().unwrap_or(session_id);
             panes.push(shared::PaneConfig {
+                cli_task: None,
                 pane_id,
                 provider: shared::Provider::Claude,
                 mode: shared::PaneMode::Interactive,
@@ -6733,6 +6906,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp project");
         let mut metadata = get_or_create_project(dir.path()).expect("create project");
         let mut managed = shared::PaneConfig {
+            cli_task: None,
             pane_id: 178,
             provider: Provider::Claude,
             mode: shared::PaneMode::Deadloop,
@@ -6862,6 +7036,7 @@ mod tests {
         effort_arc: Arc<Mutex<Option<String>>>,
     ) -> PaneMeta {
         PaneMeta {
+            cli_task: None,
             kind: shared::PaneKind::Agent,
             mode: shared::PaneMode::Deadloop,
             provider,
@@ -6986,6 +7161,7 @@ mod tests {
         stop_requested: bool,
     ) -> shared::PaneConfig {
         shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider: Provider::Codex,
             mode,
@@ -7032,6 +7208,7 @@ mod tests {
         managed: bool,
     ) -> PaneMeta {
         PaneMeta {
+            cli_task: None,
             kind: shared::PaneKind::Agent,
             mode,
             provider: Provider::Claude,
@@ -8514,6 +8691,7 @@ mod tests {
         }
 
         let TuiEvent::AddTabWithConfig {
+            cli_task: _,
             pane_id,
             label,
             claude_session_id,
@@ -8714,6 +8892,7 @@ mod tests {
         metadata.team_enabled = true;
         metadata.disallowed_tab_types = vec!["terminal:codex".to_string()];
         metadata.panes = vec![shared::PaneConfig {
+            cli_task: None,
             pane_id: 42,
             provider: Provider::Codex,
             mode: shared::PaneMode::Deadloop,
@@ -9270,6 +9449,7 @@ mod tests {
             metas.insert(
                 1,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Claude,
@@ -9297,6 +9477,7 @@ mod tests {
             metas.insert(
                 2,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Codex,
@@ -9336,6 +9517,7 @@ mod tests {
             metas.insert(
                 1,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Claude,
@@ -9375,6 +9557,7 @@ mod tests {
             metas.insert(
                 1,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Claude,
@@ -9402,6 +9585,7 @@ mod tests {
             metas.insert(
                 2,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Codex,
@@ -9441,6 +9625,7 @@ mod tests {
             metas.insert(
                 7,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Minimax,
@@ -9591,6 +9776,7 @@ mod tests {
             metas.insert(
                 9,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Claude,
@@ -9630,6 +9816,7 @@ mod tests {
             metas.insert(
                 10,
                 PaneMeta {
+                    cli_task: None,
                     kind: shared::PaneKind::Agent,
                     mode: shared::PaneMode::Interactive,
                     provider: Provider::Claude,
@@ -11153,6 +11340,7 @@ mod tests {
         machine: Option<(Uuid, &str)>,
     ) -> shared::PaneConfig {
         shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider: Provider::Claude,
             mode: shared::PaneMode::Interactive,
@@ -14044,6 +14232,7 @@ fn cli_capabilities(
     let mut capabilities = vec![
         shared::PROJECT_POLICY_CAPABILITY.to_string(),
         shared::MOBILE_TASK_LAUNCH_CAPABILITY.to_string(),
+        shared::PANE_TASK_CAPABILITY.to_string(),
         shared::OPENCODE_TERMINAL_CAPABILITY.to_string(),
         shared::ANTIGRAVITY_TERMINAL_CAPABILITY.to_string(),
         shared::OMP_TERMINAL_CAPABILITY.to_string(),
@@ -14860,6 +15049,7 @@ async fn run_server_connection(
                                                         replayed = true;
                                                         let queued = buffered_input.take();
                                                         let _ = tui_event_tx.send(TuiEvent::AddTabWithConfig {
+                                                            cli_task: None,
                                                             pane_id: target_pane,
                                                             label: meta.label,
                                                             claude_session_id,
@@ -14965,7 +15155,33 @@ async fn run_server_connection(
                                                     target_pane, LEGACY_BOT_RETIRED,
                                                 ).await;
                                             }
-                                            ServerToCli::AddPane { session_id: _, pane_config, isolated_worktree, initial_input } => {
+                                            ServerToCli::ControlPaneTask { session_id: target, pane_id, control } => {
+                                                if target == session_id {
+                                                    let _ = tui_event_tx.send(TuiEvent::ControlPaneTask { pane_id, control });
+                                                }
+                                            }
+                                            ServerToCli::AddPane { session_id: target, pane_config, isolated_worktree, initial_input } => {
+                                                if let Some(binding) = pane_config.cli_task.as_deref() {
+                                                    let pane_id = pane_config.pane_id;
+                                                    let wrong_host = pane_config.machine_id.is_some_and(|id| {
+                                                        Some(id) != store.owner.machine_id()
+                                                    });
+                                                    let collision = pane_metas.lock().unwrap().get(&pane_id)
+                                                        .is_some_and(|meta| meta.cli_task.as_deref() != Some(binding));
+                                                    if target != session_id || wrong_host || collision {
+                                                        let update = shared::PaneTaskUpdate::failed(
+                                                            binding.task_id, binding.turn,
+                                                            "The requested project, machine or tab is no longer available",
+                                                        );
+                                                        let reply = CliToServer::PaneTaskUpdate {
+                                                            session_id, pane_id, update: Box::new(update),
+                                                        };
+                                                        if let Ok(json) = serde_json::to_string(&reply) {
+                                                            let _ = ws_sender.send(Message::Text(json)).await;
+                                                        }
+                                                        continue;
+                                                    }
+                                                }
                                                 if pane_config.mode == shared::PaneMode::Deadloop {
                                                     report_retired_launch_rejection(
                                                         &status_tx, &mut ws_sender, session_id,
@@ -15104,6 +15320,7 @@ async fn run_server_connection(
                                                 };
                                                 // Delegate to TUI event handler which has server_tx and can spawn the session thread
                                                 let _ = tui_event_tx.send(TuiEvent::AddTabWithConfig {
+                                                    cli_task: pane_config.cli_task,
                                                     pane_id: pane_config.pane_id,
                                                     label,
                                                     claude_session_id: pane_config.session_id,

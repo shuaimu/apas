@@ -37,6 +37,7 @@ pub fn create_router(state: AppState) -> Router {
         .allow_headers(Any);
 
     Router::new()
+        .merge(ws_web::pane_tasks::router())
         .merge(jobs::router())
         .merge(workers::router())
         .merge(job_policy::router())

@@ -714,7 +714,11 @@ mod tests {
     fn native_task_ids_stay_above_every_allocated_id() {
         for _ in 0..1000 {
             let id = native_task_pane_id(Uuid::new_v4());
-            assert!(id > LAST_ALLOCATED_PANE_ID && id >= 10_000, "{id}");
+            assert!(
+                id > LAST_ALLOCATED_PANE_ID,
+                "overlaps the allocated tab range: {id}"
+            );
+            assert!(id >= 10_000, "below the native task range: {id}");
         }
         let request = Uuid::new_v4();
         assert_eq!(native_task_pane_id(request), native_task_pane_id(request));

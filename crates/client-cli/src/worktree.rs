@@ -1187,6 +1187,7 @@ mod tests {
     fn write_shared_metadata(dir: &Path, pane_8_worktree: Option<&str>) -> uuid::Uuid {
         let other_machine = uuid::Uuid::new_v4();
         let pane = |pane_id: u32| shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider: shared::Provider::Codex,
             mode: shared::PaneMode::Interactive,

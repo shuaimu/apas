@@ -1,6 +1,6 @@
 # APAS - Autonomous Programming Agent System
 
-APAS runs coding agents against your projects, from a browser or a phone.
+APAS runs coding agents against your projects from a browser, a phone or the CLI.
 
 A project is any directory with an `.apas` file. The work happens in **panes**,
 each hosting one agent. You create a pane, talk to it, reboot it, and close it.
@@ -23,6 +23,8 @@ terminal views, the project overview, and the diff and pull-request handoffs.
 
 - **Terminal panes**: each pane runs a provider's real interactive TUI on a pty
   and streams it to the browser, so you get the CLI exactly as it ships
+- **CLI tasks** let scripts and other agents start a Codex or Claude tab,
+  collect a reply and send a follow-up in the same conversation
 - **Claude, Codex, OpenCode, Antigravity, and OMP**, plus Claude against a DeepSeek backend
 - **Read it as a conversation**: a per-pane toggle swaps the live terminal for a
   structured transcript, recovered from the provider's own session files
@@ -65,7 +67,8 @@ back to a glibc build, so an update can never brick the binary.
 apas update
 ```
 
-A launch also checks for a newer version and installs it before starting.
+A normal project launch also checks for a newer version and installs it before
+starting. Task commands skip the update check.
 
 A **daemon**, though, is replaced only when you ask. It now hosts every project
 on the machine as a supervised task, so replacing it means stopping all of them
@@ -103,6 +106,73 @@ pane names.
 Registration needs either an **invitation**, which an administrator issues and
 which works with any address, or an email address in a domain the deployment
 has opened for self-signup. The signup page states which applies.
+
+## Run a task from a script or another agent
+
+A Claude agent with shell access can use `apas run` to open a Codex tab.
+Start the project in APAS first. The server, project host and calling CLI
+must support tasks. The host needs the provider installed and signed in.
+Codex tasks require a Linux host so APAS can identify the exact conversation
+when several tabs use the same directory. `--provider claude` also works.
+
+From the project directory, after `apas login`, this example uses `jq` to
+keep the task ID across commands.
+
+```bash
+set -e
+task=$(apas run --provider codex --prompt "Review the failing tests" --json)
+id=$(jq -er '.task_id' <<<"$task")
+apas status "$id" --json
+apas wait "$id" --turn 1 --timeout 600 --json
+
+apas resume "$id" --prompt "Fix the failure and rerun the tests" --json
+apas wait "$id" --turn 2 --timeout 900 --json
+```
+
+To interrupt a running turn, use `apas stop "$id" --json`. A `stopping`
+response acknowledges the request. Use `wait` to see how the turn ended.
+APAS sends Escape after the provider records the prompt. If the provider
+never confirms the interrupt, `status` and `wait` report an error after
+30 seconds. Inspect the tab before acting again. This can happen when
+Claude restores a prompt before emitting its first token.
+The tab stays in the project. You can resume a completed or interrupted turn
+while its original terminal and conversation are still live. Close the tab
+from the dashboard when you're done.
+
+**For CI**, supply an APAS account token in `APAS_TOKEN` and specify
+`--server wss://your-apas-host` if needed. From outside the checkout, pass
+`--project <project-uuid>` to `run`. Add `--machine <machine-uuid>` when
+several machines run that project. Without `--project`, APAS finds the nearest
+`.apas` file in or above the current directory (or `-d DIR`) and targets this
+machine by default. Other commands need only the task ID and the same account.
+Pipe multiline input into `--prompt -` to keep it out of the caller's arguments.
+Use a plain-text instruction of up to 16,000 UTF-8 bytes. Start with a word
+so the prompt cannot be mistaken for an option or a provider command
+(`-`, `/` and `!` are reserved at the start). The result limit is 256 KiB.
+
+With `--json`, each command writes one object to
+stdout. `run` and `resume` return as soon as APAS queues the request.
+`status` reports the latest turn. `wait` pins the requested turn, or the first
+one it sees. A new turn clears the previous `result`. The tab retains its
+conversation history.
+
+| `wait` exit | Meaning |
+| --- | --- |
+| 0 | `completed` with the provider's final text in `result` |
+| 1 | `failed`, `stopped`, a changed turn, or a request error |
+| 2 | Invalid arguments |
+| 3 | `needs_input`. Answer the question in the tab and wait again |
+| 124 | `timeout`. The turn can continue and you can wait again |
+
+Use a timeout in CI. Login, trust dialogs and some provider prompts can require
+attention in the dashboard. If delivery is uncertain, check `status` using
+the returned task ID before submitting more work. Avoid typing another prompt
+into the tab while a task is running.
+
+These tabs use the project's shared checkout and the same permission bypass
+as an interactive APAS terminal. Only submit trusted instructions. A completed
+turn confirms the provider's reply. Check the changes and test results before
+relying on them.
 
 ## Key concepts
 

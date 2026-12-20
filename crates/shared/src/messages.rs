@@ -524,6 +524,13 @@ pub enum CliToServer {
         status: Option<String>,
     },
 
+    /// A provider observation for one terminal turn submitted through the CLI.
+    PaneTaskUpdate {
+        session_id: Uuid,
+        pane_id: u32,
+        update: Box<crate::PaneTaskUpdate>,
+    },
+
     /// Authoritative terminal state, emitted on spawn/exit and for every
     /// configured terminal immediately after each CLI session reconnect.
     TerminalState {
@@ -726,6 +733,13 @@ pub enum ServerToCli {
         /// without risking a duplicate or missing follow-up Input frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_input: Option<String>,
+    },
+
+    /// Follow up in or interrupt the exact terminal assigned to this CLI task.
+    ControlPaneTask {
+        session_id: Uuid,
+        pane_id: u32,
+        control: Box<crate::PaneTaskControl>,
     },
 
     /// Remove a pane from the session. `cleanup_action` (when Some) is
@@ -1071,6 +1085,7 @@ impl ServerToCli {
             | Self::UpdatePaneManualMode { pane_id, .. }
             | Self::TerminalInput { pane_id, .. }
             | Self::TerminalResize { pane_id, .. }
+            | Self::ControlPaneTask { pane_id, .. }
             | Self::ControlPaneAutopilot { pane_id, .. } => Pane(*pane_id),
             // The summarizer runs no tools, but it hands this pane's
             // conversation to a provider under the receiving host's own
@@ -3946,6 +3961,9 @@ pub struct PaneConfig {
     #[serde(default)]
     pub kind: PaneKind,
     pub session_id: Uuid, // Provider-specific session for --resume
+    /// Present only for a terminal started with `apas run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_task: Option<Box<crate::PaneTaskBinding>>,
     #[serde(default)]
     pub is_paused: bool, // Only meaningful for deadloop
     #[serde(default)]
@@ -4076,6 +4094,7 @@ impl PaneConfig {
     /// Create default pane configs for a new project (Claude interactive only)
     pub fn defaults() -> Vec<PaneConfig> {
         vec![PaneConfig {
+            cli_task: None,
             pane_id: PANE_ID_INTERACTIVE,
             provider: Provider::Claude,
             mode: PaneMode::Interactive,
@@ -6556,6 +6575,20 @@ mod project_instances_tests {
             (
                 ServerToCli::GeneratePaneWorkSummary { job: summary_job },
                 Pane(9),
+            ),
+            (
+                ServerToCli::ControlPaneTask {
+                    session_id: s,
+                    pane_id: 3,
+                    control: Box::new(crate::PaneTaskControl {
+                        task_id: Uuid::new_v4(),
+                        turn: 1,
+                        conversation_id: None,
+                        instance_id: None,
+                        action: crate::PaneTaskAction::Stop,
+                    }),
+                },
+                Pane(3),
             ),
             (
                 ServerToCli::ControlPaneAutopilot {

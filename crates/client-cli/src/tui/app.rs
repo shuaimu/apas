@@ -52,6 +52,7 @@ pub struct PaneOutput {
 pub enum TuiEvent {
     AddTab,
     AddTabWithConfig {
+        cli_task: Option<Box<shared::PaneTaskBinding>>,
         pane_id: u32,
         label: String,
         claude_session_id: uuid::Uuid,
@@ -72,6 +73,10 @@ pub enum TuiEvent {
         /// Agent (headless worker) vs Terminal (pty-hosted TUI). Terminal
         /// tabs skip the agent spawn entirely — see `handle_tui_events`.
         kind: shared::PaneKind,
+    },
+    ControlPaneTask {
+        pane_id: u32,
+        control: Box<shared::PaneTaskControl>,
     },
     CloseTab {
         pane_id: u32,

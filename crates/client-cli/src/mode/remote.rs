@@ -597,6 +597,7 @@ async fn run_connection(
                     | Ok(ServerToCli::PausePane { .. })
                     | Ok(ServerToCli::ResumePane { .. })
                     | Ok(ServerToCli::RebootPane { .. })
+                    | Ok(ServerToCli::ControlPaneTask { .. })
                     | Ok(ServerToCli::AddPane { .. })
                     | Ok(ServerToCli::RemovePane { .. })
                     | Ok(ServerToCli::RequestPaneList { .. })

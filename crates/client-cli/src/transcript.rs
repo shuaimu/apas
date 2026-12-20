@@ -1469,67 +1469,149 @@ fn find_codex_rollout_in_proc(
     select_codex_rollout(candidates, cwd)
 }
 
-/// Read a transcript and stamp every turn with the pane it belongs to.
-pub fn read_turns(path: &Path, pane_id: u32, is_codex: bool) -> Result<Vec<TurnRecord>> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
-    };
-    let mut turns = if is_codex {
-        parse_codex(&raw)
-    } else {
-        parse_claude(&raw)
-    };
-    for t in &mut turns {
-        t.pane_id = pane_id;
-    }
-    Ok(turns)
+/// Provider evidence that must not be mistaken for a completed reply.
+/// In particular a Codex abort and a completion both make a tab idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnEnd {
+    Interrupted,
+    Failed,
+    NoReply,
 }
 
-/// A Codex transcript plus its provider-confirmed current task state.
-///
-/// A restored pane suppresses old turns so they are not republished, but an
-/// unmatched `task_started` still has to restore Working after a reconnect.
-pub(crate) fn read_codex_snapshot(
+#[derive(Default)]
+pub(crate) struct TerminalTranscript {
+    pub turns: Vec<TurnRecord>,
+    pub working: Option<bool>,
+    pub end: Option<TurnEnd>,
+}
+
+/// Read the turn data and the provider boundary from the same file contents.
+/// A restored pane suppresses old chat messages but still needs current state.
+pub(crate) fn read_terminal_transcript(
     path: &Path,
     pane_id: u32,
-) -> Result<(Vec<TurnRecord>, Option<bool>)> {
+    is_codex: bool,
+) -> Result<TerminalTranscript> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), None));
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
     };
-    let mut turns = parse_codex(&raw);
+    let (mut turns, working, end) = if is_codex {
+        let (working, end) = codex_task_state(&raw);
+        (parse_codex(&raw), working, end)
+    } else {
+        (parse_claude(&raw), None, claude_turn_end(&raw))
+    };
     for turn in &mut turns {
         turn.pane_id = pane_id;
     }
-    Ok((turns, codex_working_state(&raw)))
+    Ok(TerminalTranscript {
+        turns,
+        working,
+        end,
+    })
 }
 
-/// Latest explicit task lifecycle recorded by Codex. File order is
-/// authoritative because a TUI runs one root task at a time.
-fn codex_working_state(raw: &str) -> Option<bool> {
-    for line in raw.lines().rev().filter(|line| !line.trim().is_empty()) {
+pub(crate) fn is_interruption(text: &str) -> bool {
+    let text = text.trim();
+    matches!(
+        text,
+        "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+    ) || (text.starts_with("<turn_aborted>") && text.ends_with("</turn_aborted>"))
+}
+
+fn claude_turn_end(raw: &str) -> Option<TurnEnd> {
+    for line in raw.lines().rev() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if record.get("type").and_then(Value::as_str) != Some("event_msg") {
-            continue;
-        }
-        match record
-            .get("payload")
-            .and_then(|payload| payload.get("type"))
-            .and_then(Value::as_str)
-        {
-            Some("task_started") => return Some(true),
-            Some("task_complete" | "turn_aborted") => return Some(false),
+        match record["type"].as_str() {
+            Some("assistant") => {
+                return (record["isApiErrorMessage"] == true
+                    || matches!(
+                        record["message"]["stop_reason"].as_str(),
+                        Some("error" | "max_tokens")
+                    ))
+                .then_some(TurnEnd::Failed);
+            }
+            Some("user") => {
+                let text = claude_text(&record["message"]["content"]);
+                return is_interruption(&text).then_some(TurnEnd::Interrupted);
+            }
             _ => {}
         }
     }
     None
+}
+
+/// File order is authoritative because a TUI runs one root task at a time.
+fn codex_task_state(raw: &str) -> (Option<bool>, Option<TurnEnd>) {
+    let mut newer_prompt = false;
+    let mut complete = false;
+    for line in raw.lines().rev().filter(|line| !line.trim().is_empty()) {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        // A task_complete can follow a failed tool call or just commentary.
+        // Require an actual final assistant message in this same turn. Older
+        // rollouts do not record the optional phase or last_agent_message.
+        if complete && record["type"] == "response_item" && record["payload"]["type"] == "message" {
+            let payload = &record["payload"];
+            match payload["role"].as_str() {
+                Some("assistant") => {
+                    let has_text = payload["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|part| part["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+                    });
+                    let missing = !has_text || payload["phase"] == "commentary";
+                    return (Some(false), missing.then_some(TurnEnd::NoReply));
+                }
+                Some("user") => return (Some(false), Some(TurnEnd::NoReply)),
+                _ => {}
+            }
+        }
+        if record["type"] == "response_item"
+            && record["payload"]["role"] == "user"
+            && !is_interruption(
+                record["payload"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+        {
+            newer_prompt = true;
+        }
+        if record["type"] != "event_msg" {
+            continue;
+        }
+        match record["payload"]["type"].as_str() {
+            Some("task_started" | "task_complete") if complete => {
+                return (Some(false), Some(TurnEnd::NoReply))
+            }
+            Some("task_started") => return (Some(true), None),
+            Some("task_complete") if newer_prompt => return (Some(false), None),
+            Some("task_complete") => {
+                if record["payload"]
+                    .get("last_agent_message")
+                    .is_some_and(|text| text.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
+                    return (Some(false), Some(TurnEnd::NoReply));
+                }
+                complete = true;
+            }
+            Some("turn_aborted") => {
+                return (Some(false), (!newer_prompt).then_some(TurnEnd::Interrupted))
+            }
+            Some("error") if !newer_prompt => return (Some(false), Some(TurnEnd::Failed)),
+            _ => {}
+        }
+    }
+    if complete {
+        (Some(false), Some(TurnEnd::NoReply))
+    } else {
+        (None, None)
+    }
 }
 
 /// An OMP session file with two autopilots in it, for the tests here and in
@@ -2403,23 +2485,71 @@ mod tests {
 {"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"still working"}]}}
 "#;
-        assert_eq!(codex_working_state(active), Some(true));
+        assert_eq!(codex_task_state(active).0, Some(true));
 
         let complete = format!(
             "{active}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"turn-1\"}}}}"
         );
-        assert_eq!(codex_working_state(&complete), Some(false));
+        assert_eq!(codex_task_state(&complete), (Some(false), None));
 
         let restarted = format!(
             "{complete}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"turn-2\"}}}}"
         );
-        assert_eq!(codex_working_state(&restarted), Some(true));
+        assert_eq!(codex_task_state(&restarted).0, Some(true));
 
         let aborted = format!(
             "{restarted}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_aborted\",\"turn_id\":\"turn-2\"}}}}"
         );
-        assert_eq!(codex_working_state(&aborted), Some(false));
-        assert_eq!(codex_working_state("{\"type\":\"session_meta\"}"), None);
+        assert_eq!(
+            codex_task_state(&aborted),
+            (Some(false), Some(TurnEnd::Interrupted))
+        );
+        let later = aborted
+            + "\n"
+            + r#"{"type":"response_item","payload":{"role":"user","content":[{"text":"continue"}]}}"#;
+        assert_eq!(codex_task_state(&later).1, None);
+        let failed = later + "\n" + r#"{"type":"event_msg","payload":{"type":"error"}}"#;
+        assert_eq!(codex_task_state(&failed).1, Some(TurnEnd::Failed));
+        assert_eq!(codex_task_state("{\"type\":\"session_meta\"}").0, None);
+    }
+
+    #[test]
+    fn codex_task_completion_cannot_promote_a_preamble_or_a_previous_reply() {
+        let before = r#"
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"Earlier result"}]}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"New task"}]}}
+"#;
+        let progress = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"text":"Looking now"}]}}"#;
+        let complete = r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
+        for raw in [
+            format!("{before}{complete}"),
+            format!("{before}{progress}\n{complete}"),
+        ] {
+            assert_eq!(
+                codex_task_state(&raw),
+                (Some(false), Some(TurnEnd::NoReply))
+            );
+        }
+        let failed = format!(
+            "{before}{progress}\n{}\n{complete}",
+            r#"{"type":"event_msg","payload":{"type":"error"}}"#
+        );
+        assert_eq!(codex_task_state(&failed).1, Some(TurnEnd::Failed));
+    }
+
+    #[test]
+    fn claude_task_ends_are_scoped_to_the_latest_turn() {
+        let interrupted =
+            r#"{"type":"user","message":{"content":"[Request interrupted by user]"}}"#;
+        assert_eq!(claude_turn_end(interrupted), Some(TurnEnd::Interrupted));
+        let next =
+            interrupted.to_owned() + "\n" + r#"{"type":"user","message":{"content":"continue"}}"#;
+        assert_eq!(claude_turn_end(&next), None);
+        let error = next
+            + "\n"
+            + r#"{"type":"assistant","message":{"content":"error","stop_reason":"end_turn"},"isApiErrorMessage":true}"#;
+        assert_eq!(claude_turn_end(&error), Some(TurnEnd::Failed));
     }
 
     #[test]
@@ -2508,7 +2638,7 @@ mod tests {
             r#"{"type":"assistant","timestamp":"t","message":{"content":"hi"}}"#,
         )
         .unwrap();
-        let turns = read_turns(&path, 77, false).unwrap();
+        let turns = read_terminal_transcript(&path, 77, false).unwrap().turns;
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].pane_id, 77);
     }
@@ -2517,9 +2647,12 @@ mod tests {
     fn a_missing_transcript_reads_empty_rather_than_failing() {
         // Normal before the agent's first turn.
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_turns(&dir.path().join("nope.jsonl"), 1, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            read_terminal_transcript(&dir.path().join("nope.jsonl"), 1, false)
+                .unwrap()
+                .turns
+                .is_empty()
+        );
     }
 
     #[test]

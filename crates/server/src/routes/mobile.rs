@@ -798,6 +798,7 @@ pub async fn launch_task(
             .filter(|instance| instance.capable)
             .and_then(|instance| instance.machine_id);
         let pane_config = PaneConfig {
+            cli_task: None,
             pane_id,
             provider: profile.provider,
             mode: profile.mode,
@@ -955,6 +956,7 @@ mod tests {
 
     fn test_pane(pane_id: u32, label: &str) -> shared::PaneConfig {
         shared::PaneConfig {
+            cli_task: None,
             pane_id,
             provider: shared::Provider::Claude,
             mode: shared::PaneMode::Interactive,

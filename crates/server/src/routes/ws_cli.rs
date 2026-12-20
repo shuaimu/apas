@@ -121,6 +121,11 @@ fn inbound_scope(message: &CliToServer) -> InboundScope {
             pane_id,
             ..
         }
+        | CliToServer::PaneTaskUpdate {
+            session_id,
+            pane_id,
+            ..
+        }
         | CliToServer::TerminalState {
             session_id,
             pane_id,
@@ -2004,6 +2009,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     )
                                     .await;
                             }
+                            Ok(CliToServer::PaneTaskUpdate { session_id, pane_id, update }) => {
+                                if let Err(error) = super::ws_web::pane_tasks::observe(
+                                    &state, cli_id, session_id, pane_id, *update,
+                                ).await {
+                                    tracing::warn!(%error, %session_id, pane_id, "could not record terminal task observation");
+                                }
+                            }
                             Ok(CliToServer::TerminalState { session_id, pane_id, instance_id, lifecycle, status, runtime }) => {
                                 let Ok((_project_id, _operation_guard)) = state
                                     .active_session_operation(&session_id.to_string())
@@ -3125,6 +3137,14 @@ mod instance_tests {
                     pane_id: 4,
                     instance_id: None,
                     status: None,
+                },
+                Pane(s, 4),
+            ),
+            (
+                CliToServer::PaneTaskUpdate {
+                    session_id: s,
+                    pane_id: 4,
+                    update: Box::new(shared::PaneTaskUpdate::failed(Uuid::new_v4(), 1, "failed")),
                 },
                 Pane(s, 4),
             ),

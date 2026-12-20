@@ -182,6 +182,7 @@ impl ProjectMetadata {
 
             self.panes = vec![
                 PaneConfig {
+                    cli_task: None,
                     pane_id: shared::PANE_ID_DEADLOOP,
                     provider: shared::Provider::Claude,
                     mode: shared::PaneMode::Deadloop,
@@ -205,6 +206,7 @@ impl ProjectMetadata {
                     hostname: None,
                 },
                 PaneConfig {
+                    cli_task: None,
                     pane_id: shared::PANE_ID_INTERACTIVE,
                     provider: shared::Provider::Claude,
                     mode: shared::PaneMode::Interactive,

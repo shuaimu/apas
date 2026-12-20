@@ -4383,6 +4383,17 @@
             "null"
           ]
         },
+        "cli_task": {
+          "description": "Present only for a terminal started with `apas run`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PaneTaskBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "effort": {
           "type": [
             "string",
@@ -4551,6 +4562,36 @@
         "live_adoptable",
         "restart_required_on_cli_reboot",
         "structured_pane_may_resume"
+      ]
+    },
+    "PaneTaskBinding": {
+      "description": "The only task metadata saved in a project's roster. The prompt is\nidentified by a namespaced UUID for equality, never used for authority.\n`after` excludes all transcript records consumed by earlier turns, even\nwhen the same instruction is submitted twice.",
+      "type": "object",
+      "properties": {
+        "after": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "prompt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "task_id",
+        "turn",
+        "after",
+        "prompt_id"
       ]
     },
     "PaneType": {

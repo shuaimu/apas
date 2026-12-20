@@ -2900,6 +2900,10 @@ export interface PaneConfig {
    * is fine — claude's context window is large.
    */
   backstory?: string | null;
+  /**
+   * Present only for a terminal started with `apas run`.
+   */
+  cli_task?: PaneTaskBinding | null;
   effort?: string | null;
   /**
    * One-line objective the pane is currently working toward, e.g.
@@ -3041,6 +3045,19 @@ export interface PaneConfig {
    * just because the field is set.
    */
   worktree_path?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * The only task metadata saved in a project's roster. The prompt is
+ * identified by a namespaced UUID for equality, never used for authority.
+ * `after` excludes all transcript records consumed by earlier turns, even
+ * when the same instruction is submitted twice.
+ */
+export interface PaneTaskBinding {
+  after: number;
+  prompt_id: string;
+  task_id: string;
+  turn: number;
   [k: string]: unknown;
 }
 /**

@@ -89,6 +89,42 @@ The server caches and broadcasts machine, session and pane state. The web UI
 lets a person open panes, talk to them, inspect their diffs, and hand off to a
 PR.
 
+### CLI tasks in interactive terminal tabs
+
+`apas run --provider codex --prompt "..." --json` creates an ordinary
+interactive terminal in a running project. A script or another agent can use
+`apas status ID`, `apas wait ID --turn N --timeout SECONDS`,
+`apas resume ID --prompt "..."` and `apas stop ID`. All five support `--json`.
+See the README for a complete example and exit codes. There is no schedule,
+worker grant, verification or publication step. The tab shares the project's
+checkout and terminal permissions, including the provider's existing approval
+settings. Keep untrusted input out of prompts.
+
+The command process uses `--token`, `APAS_TOKEN` or the saved APAS login, in
+that order. It makes authenticated requests under `/projects/tasks` without
+starting a daemon or updating the CLI. The project must already be running
+on a host advertising `cli_pane_tasks_v1`. Upgrade the server first, then the
+project host and calling CLI. Task control requires the submitting account and
+current runtime access on the original machine. New launches use the existing
+project policy and the host's tab allowlist.
+
+`pane_tasks` in SQLite stores the current turn, binding and latest outcome.
+The pane roster in `.apas` includes the task ID, turn, previous transcript
+cursor and prompt fingerprint. Full prompts and older replies remain in the
+normal conversation history. The host accepts Codex on Linux with a verified
+rollout and Claude with the matching session transcript. It correlates a
+prompt with native completion or interruption evidence. A changed terminal,
+conversation or intervening prompt fences follow-ups. A task can be read after
+the tab closes. Resume requires its live terminal. The host sends one Escape
+for `stop`, waiting for the prompt to appear if necessary. A provider can
+cancel without recording an interruption. After 30 seconds without evidence
+the caller is directed to the tab. Never replay an uncertain mutation.
+
+For a local loopback check, build `cargo build -p apas -p apas-server` and run
+`python3 scripts/test_cli_pane_tasks.py` on Linux. Add `--hosted --dashboard`
+to include tmux and a dashboard WebSocket client using Node 22 or newer.
+The fixture uses temporary accounts, a private project and stand-in providers.
+
 ### Autonomous workers: deployment remains qualification-gated
 
 The worker control plane lives in `crates/server/src/workers/` and

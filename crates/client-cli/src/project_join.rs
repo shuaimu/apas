@@ -304,7 +304,7 @@ pub fn http_client() -> Result<reqwest::Client> {
 
 /// The server's HTTP base for the WebSocket URL the CLI is configured with,
 /// derived the way `auth::login` derives it.
-fn http_base(server_url: &str) -> String {
+pub(crate) fn http_base(server_url: &str) -> String {
     let base = if let Some(rest) = server_url.strip_prefix("wss://") {
         format!("https://{rest}")
     } else if let Some(rest) = server_url.strip_prefix("ws://") {

@@ -12,6 +12,7 @@ pub mod job_policy;
 pub mod jobs;
 mod models;
 mod open_state;
+pub(crate) mod pane_tasks;
 mod shared_cluster;
 pub mod workers;
 #[cfg(test)]
@@ -1055,6 +1056,8 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+
+        self.create_pane_tasks_table().await?;
 
         // Mobile task launch results are retained independently of an HTTP
         // connection. The instruction is deliberately not stored: the keyed

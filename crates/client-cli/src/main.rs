@@ -34,6 +34,7 @@ mod provider_availability;
 mod provider_local;
 mod summary_runner;
 mod supervisor;
+mod task_cli;
 mod terminal_pane;
 mod transcript;
 mod tui;
@@ -82,7 +83,7 @@ struct RunningDaemon {
 
 #[derive(Parser)]
 #[command(name = "apas")]
-#[command(about = "Claude Code wrapper - runs locally and streams output to remote server")]
+#[command(about = "Run coding agents and manage projects with APAS")]
 #[command(version = env!("APAS_VERSION"))]
 struct Cli {
     /// Run in offline/local mode only - no server connection
@@ -111,15 +112,15 @@ struct Cli {
     hybrid: bool,
 
     /// Server URL (overrides config)
-    #[arg(long)]
+    #[arg(long, global = true)]
     server: Option<String>,
 
     /// Auth token (overrides config)
-    #[arg(long)]
+    #[arg(long, global = true)]
     token: Option<String>,
 
     /// Working directory
-    #[arg(short = 'd', long)]
+    #[arg(short = 'd', long, global = true)]
     working_dir: Option<String>,
 
     #[command(subcommand)]
@@ -128,6 +129,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(flatten)]
+    Task(task_cli::TaskCommand),
     /// Manage configuration
     Config {
         #[command(subcommand)]
@@ -246,7 +249,19 @@ enum ConfigAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|err| {
+        // A caller piping a task response into a JSON parser must also be
+        // able to read argument errors, even before a task ID is available.
+        if err.use_stderr() && std::env::args_os().any(|arg| arg == "--json") {
+            println!("{}", serde_json::json!({"error": err.to_string()}));
+            std::process::exit(err.exit_code());
+        }
+        err.exit()
+    });
+    if let Some(Commands::Task(command)) = &cli.command {
+        // Keep automation output independent of logging, updates and daemon startup.
+        std::process::exit(task_cli::run(&cli, command).await);
+    }
 
     // A pane-host's stderr is the tmux pane it runs in, which vanishes with
     // the process. It also logs to a host-local file that outlives it (see
@@ -323,6 +338,7 @@ async fn main() -> Result<()> {
     // Handle subcommands
     if let Some(command) = cli.command {
         match command {
+            Commands::Task(_) => unreachable!("task commands return before daemon setup"),
             Commands::Config { action } => return handle_config_command(action).await,
             Commands::Update => {
                 println!("Checking for updates...");
