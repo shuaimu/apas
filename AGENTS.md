@@ -215,6 +215,38 @@ existing nginx `/ws/` and `/projects/` locations cover the transport.
 Rollback starts by stopping the host and retaining its storage. Remove
 client access before removing the routes. No worker policy changes apply.
 
+#### Production release on 2026-12-21
+
+Release `20261221T231915Z` shipped Apps and the interactive CLI task
+routes at `9580699`, version **26.12.10**. The server started at 23:24:26
+UTC and the matching web and protocol pair at 23:25:24 UTC. The previous
+binary, configuration, SQLite snapshots and web and protocol directories
+are under `/opt/apas/backups/deploy-20261221T231915Z`. The new web build
+retained the previous static assets. nginx and worker policy were unchanged.
+
+The preflight audits found a new [parse5 advisory](https://github.com/advisories/GHSA-wp8c-jm64-5g84)
+under jsdom. Both web locks moved to parse5 8.1.1 and entities 9.0.0,
+without new overrides. Clean npm and frozen pnpm installs each passed
+1,772 web tests. The web, protocol runtime and app host audits were clean.
+The production machine repeated both npm release audits and built with
+zero lint errors and three existing warnings. The Rust workspace passed
+1,425 tests with two ignored, and the app host passed 23 tests.
+
+The 13 checked pages and 34 referenced assets loaded. Authenticated Apps
+and Workers requests returned JSON. All 13 project instances reconnected.
+Both APAS terminals kept their running PTY identities. Chromium rendered
+terminal output with both WebGL and the DOM renderer. The production Apps
+page built the example on a temporary, isolated Linux host using the
+static release CLI. Both interactions passed on both screen sizes. The test
+host disconnected afterwards. This exercise used no model account and
+published no generated app. No daemon reboot or recurring job took place.
+
+The release binaries also passed the local two-instance CLI task exercise
+with stand-in providers, both directly and through tmux. The project hosts
+still reported 26.11.77 at deployment. Apps runs as its own process and
+works with these hosts online. CLI task commands need an updated project
+host. Use the machine owner's normal reboot procedure for that upgrade.
+
 ### CLI tasks in interactive terminal tabs
 
 `apas run --provider codex --prompt "..." --json` creates an ordinary
