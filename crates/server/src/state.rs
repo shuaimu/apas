@@ -37,6 +37,7 @@ pub struct AppState {
     pub mobile_metrics: Arc<MobileMetrics>,
     pub pane_work_summaries: Arc<PaneWorkSummaryService>,
     pub jobs: Arc<crate::jobs::JobService>,
+    pub(crate) app_hosts: Arc<crate::routes::apps::Hosts>,
     mobile_task_launch_gates: Arc<DashMap<Uuid, Arc<Mutex<()>>>>,
     project_mutation_gates: Arc<DashMap<String, Arc<RwLock<()>>>>,
     /// Serialize DB reads/publication with successful local reselections per owner.
@@ -73,6 +74,7 @@ impl AppState {
             mobile_metrics: Arc::new(MobileMetrics::default()),
             pane_work_summaries,
             jobs: Arc::new(crate::jobs::JobService::default()),
+            app_hosts: Arc::default(),
             mobile_task_launch_gates: Arc::new(DashMap::new()),
             project_mutation_gates: Arc::new(DashMap::new()),
             project_machine_preference_gates: Arc::new(DashMap::new()),

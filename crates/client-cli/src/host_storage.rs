@@ -47,7 +47,7 @@ fn durable_user_root_in(users: &Path, uid: u32, admin_uid: u32) -> Option<PathBu
     Some(user)
 }
 
-fn durable_user_root() -> Option<PathBuf> {
+pub(crate) fn durable_user_root() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let base = Path::new("/var/lib/apas");
     let meta = fs::symlink_metadata(base).ok()?;

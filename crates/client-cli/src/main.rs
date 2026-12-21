@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod app_host;
 mod attach;
 mod auth;
 mod autopilot_prompts;
@@ -129,6 +130,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run the private Apps builder on this machine (first run: apas apps setup)
+    Apps(app_host::Options),
     #[command(flatten)]
     Task(task_cli::TaskCommand),
     /// Manage configuration
@@ -258,6 +261,9 @@ async fn main() -> Result<()> {
         }
         err.exit()
     });
+    if let Some(Commands::Apps(options)) = &cli.command {
+        return app_host::run(&cli, options);
+    }
     if let Some(Commands::Task(command)) = &cli.command {
         // Keep automation output independent of logging, updates and daemon startup.
         std::process::exit(task_cli::run(&cli, command).await);
@@ -338,7 +344,9 @@ async fn main() -> Result<()> {
     // Handle subcommands
     if let Some(command) = cli.command {
         match command {
-            Commands::Task(_) => unreachable!("task commands return before daemon setup"),
+            Commands::Apps(_) | Commands::Task(_) => {
+                unreachable!("Apps and task commands return before daemon setup")
+            }
             Commands::Config { action } => return handle_config_command(action).await,
             Commands::Update => {
                 println!("Checking for updates...");

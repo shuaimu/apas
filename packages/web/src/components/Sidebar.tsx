@@ -3,7 +3,7 @@
 import { useStore } from "@/lib/store";
 import { ThemePicker } from "@/components/ThemePicker";
 import { PaneStatusDots } from "@/components/PaneStatusDots";
-import { FolderOpen, RefreshCw, Share2, Users, X, Crown, Trash2, ChevronLeft, ChevronDown, ChevronRight, BarChart3, Server, Plus, LogOut, ArrowRightLeft, MoreHorizontal, GripVertical } from "lucide-react";
+import { LayoutGrid, FolderOpen, RefreshCw, Share2, Users, X, Crown, Trash2, ChevronLeft, ChevronDown, ChevronRight, BarChart3, Server, Plus, LogOut, ArrowRightLeft, MoreHorizontal, GripVertical } from "lucide-react";
 import { CreateInstanceModal } from "./CreateInstanceModal";
 import Link from "next/link";
 import { useMemo, useRef, useState, useEffect, type DragEvent, type KeyboardEvent } from "react";
@@ -740,6 +740,10 @@ export function Sidebar({ onClose, onCollapse, width }: SidebarProps) {
             )}
           </div>
         </div>
+        <Link href="/code/apps" className="mt-3 flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:border-indigo-300 hover:text-indigo-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200">
+          <LayoutGrid aria-hidden="true" className="h-4 w-4 text-indigo-500 dark:text-indigo-300" /> Apps
+          <ChevronRight aria-hidden="true" className="ml-auto h-4 w-4 text-gray-400" />
+        </Link>
       </div>
       {/* Which question the list is answering */}
       <div className="flex gap-1 border-b border-gray-200 px-2 py-2 dark:border-gray-800">

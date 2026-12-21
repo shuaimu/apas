@@ -502,7 +502,11 @@ fn is_build_irrelevant_path(path: &str) -> bool {
     if p.ends_with(".md") {
         return true;
     }
-    // The Next.js frontend, docs, and CI — never linked into the binary.
+    // Apps setup embeds the runtime and its lockfile directly in the CLI.
+    if p.starts_with("packages/app-host/") {
+        return p.starts_with("packages/app-host/test/");
+    }
+    // Other packages, docs and CI are never linked into the binary.
     const IRRELEVANT_PREFIXES: &[&str] = &["packages/", "docs/", ".github/"];
     if IRRELEVANT_PREFIXES
         .iter()
@@ -883,6 +887,13 @@ mod tests {
         // Web frontend, docs, and CI never link into the binary.
         assert!(is_build_irrelevant_path("packages/web/src/lib/store.ts"));
         assert!(is_build_irrelevant_path("packages/web/package.json"));
+        assert!(is_build_irrelevant_path(
+            "packages/app-host/test/browser.mjs"
+        ));
+        assert!(!is_build_irrelevant_path("packages/app-host/host.mjs"));
+        assert!(!is_build_irrelevant_path(
+            "packages/app-host/package-lock.json"
+        ));
         assert!(is_build_irrelevant_path("README.md"));
         assert!(is_build_irrelevant_path("AGENTS.md"));
         assert!(is_build_irrelevant_path("docs/architecture.md"));

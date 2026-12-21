@@ -1,7 +1,10 @@
 {
-  "name": "APAS - Claude Code Remote",
+  "name": "APAS · Apps and coding agents",
   "short_name": "APAS",
-  "description": "Web interface for Claude Code",
+  "description": "Build, test and run apps on your machines. Work with coding agents in your projects.",
+  "shortcuts": [
+    { "name": "Apps", "url": "/code/apps" }
+  ],
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0a0a0a",

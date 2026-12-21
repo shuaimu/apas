@@ -5,8 +5,8 @@ import { JobConnection } from "@/components/jobs/JobConnection";
 import { TOUCH_LAYOUT_SCRIPT } from "@/lib/touchLayout";
 
 export const metadata: Metadata = {
-  title: "APAS - Claude Code Remote",
-  description: "Web interface for Claude Code",
+  title: "APAS · Apps and coding agents",
+  description: "Build, test and run apps on your machines. Work with coding agents in your projects.",
   manifest: "/manifest.json",
   icons: {
     icon: [

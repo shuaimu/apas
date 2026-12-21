@@ -8,6 +8,7 @@ use tower_http::trace::TraceLayer;
 use crate::state::AppState;
 
 pub(crate) mod admin;
+pub(crate) mod apps;
 pub mod auth;
 mod authz;
 pub(crate) mod cluster;
@@ -37,6 +38,7 @@ pub fn create_router(state: AppState) -> Router {
         .allow_headers(Any);
 
     Router::new()
+        .merge(apps::router())
         .merge(ws_web::pane_tasks::router())
         .merge(jobs::router())
         .merge(workers::router())
@@ -248,7 +250,7 @@ mod cluster_authorization_tests {
     use axum::Json;
     use jsonwebtoken::{encode, EncodingKey, Header};
 
-    async fn state() -> AppState {
+    pub(super) async fn state() -> AppState {
         let dir = std::env::temp_dir().join(format!("apas-route-authz-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("apas.db");
@@ -266,7 +268,7 @@ mod cluster_authorization_tests {
         AppState::new(db, config)
     }
 
-    async fn add_user(state: &AppState, id: &str, role: &str, status: &str) {
+    pub(super) async fn add_user(state: &AppState, id: &str, role: &str, status: &str) {
         state
             .db
             .create_user(&crate::db::User {
@@ -281,7 +283,7 @@ mod cluster_authorization_tests {
             .unwrap();
     }
 
-    fn headers(state: &AppState, user_id: &str) -> HeaderMap {
+    pub(super) fn headers(state: &AppState, user_id: &str) -> HeaderMap {
         let token = encode(
             &Header::default(),
             &auth::Claims {

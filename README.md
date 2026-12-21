@@ -1,11 +1,16 @@
 # APAS - Autonomous Programming Agent System
 
-APAS runs coding agents against your projects from a browser, a phone or the CLI.
+APAS builds web apps on your own machine and runs coding agents against your
+projects. Work from a browser, a phone or the CLI.
+
+**Apps** turns a brief into a React app with a working preview and SQLite
+storage. Bring a model API key or a local model, try changes on your phone,
+then download the source, open a draft PR or run the app on your computer.
+You can try the [feedback board](#build-an-app) without any model account.
 
 A project is any directory with an `.apas` file. The work happens in **panes**,
 each hosting one agent. You create a pane, talk to it, reboot it, and close it.
-There is no orchestration layer above that: a pane does what you ask it to, and
-nothing dispatches work between panes on its own.
+Each interactive pane acts on your instructions independently.
 
 The CLI owns the panes and worktrees on your machine, a server brokers project
 and session state, and the web UI gives you the pane tabs, the conversation and
@@ -21,6 +26,8 @@ terminal views, the project overview, and the diff and pull-request handoffs.
 
 ## Features
 
+- **Apps** builds, checks and repairs a web app on your hardware. You choose
+  when to change the app, how many model calls to allow and what to release.
 - **Terminal panes**: each pane runs a provider's real interactive TUI on a pty
   and streams it to the browser, so you get the CLI exactly as it ships
 - **CLI tasks** let scripts and other agents start a Codex or Claude tab,
@@ -68,7 +75,7 @@ apas update
 ```
 
 A normal project launch also checks for a newer version and installs it before
-starting. Task commands skip the update check.
+starting. Task and Apps commands skip the update check.
 
 A **daemon**, though, is replaced only when you ask. It now hosts every project
 on the machine as a supervised task, so replacing it means stopping all of them
@@ -106,6 +113,94 @@ pane names.
 Registration needs either an **invitation**, which an administrator issues and
 which works with any address, or an email address in a domain the deployment
 has opened for self-signup. The signup page states which applies.
+
+## Build an app
+
+Use an APAS server, web UI and CLI that support Apps. On the machine where
+you want to keep the app, sign in with your APAS account. You need Node.js
+24 or newer, npm and a system that can run sandboxed Chromium. Use a regular
+user account and a private directory on local disk. If your home directory is
+on a network drive, set `APAS_APPS_HOME` to the same private local directory
+in each terminal before running Apps commands.
+
+```bash
+apas login
+apas apps setup
+apas apps
+```
+
+Setup installs the pinned builder dependencies and Chromium. Run it again
+after a CLI update if prompted. Leave `apas apps` running and open **Apps**
+in the APAS sidebar or visit `/code/apps` in a browser signed in to the
+same account. No project registration or inbound port is needed.
+
+Choose **Use example** to try a feedback board. Add a request, vote on it
+and reload. In **Code**, edit the heading in `App.tsx` or change
+`styles.css` and choose **Check and save**. This whole path works without
+an AI or GitHub account.
+
+### Connect your accounts
+
+Leave the host running and open a second terminal on the same machine.
+Run whichever commands you need. Replace `MODEL` with a model available to your
+account and `OWNER/REPO` with an existing GitHub repository.
+
+```bash
+apas apps connect openai --model MODEL
+apas apps connect anthropic --model MODEL
+apas apps connect local --model MODEL
+apas apps connect github --repo OWNER/REPO
+```
+
+Paste keys at the hidden prompt. APAS saves them on that machine for the
+signed-in server and account. Keys are stored in a plaintext file with
+owner-only permissions. Use a trusted OS account. The provider bills API
+usage directly. An interactive coding-agent subscription does not supply
+an API key here.
+The local option expects an OpenAI-compatible chat endpoint at
+`http://127.0.0.1:11434/v1/chat/completions`. Use `--url` to choose another
+loopback port. Use `--id` to name multiple models from one provider.
+
+For GitHub, use a repository-scoped token with Contents and Pull requests
+write access. Repeat `--repo` to allow additional repositories. Reconnecting
+replaces the saved list. **Connections** shows available models and
+repositories. Refresh there to see changes. `apas apps disconnect NAME`
+removes a saved connection, for example `apas apps disconnect github`.
+Revoke the key with the provider if it should no longer work elsewhere.
+
+### Build, review and release
+
+1. Give the app a name and a brief, for example “Build a feature request
+   board with voting, status filters and an add-request form.” Choose your
+   model and a limit of one to three calls, including repairs. Select
+   **Build app**. You can stop the build. An in-flight request may still be
+   billed.
+2. Try **Preview** with sample records. Ask for a change such as “Let me
+   search by title.” APAS compiles the candidate, drives desktop and phone
+   layouts in Chromium and feeds failures back within the limit you chose.
+   Previous checks stay in force unless you explicitly retire one.
+3. Review **Checks** and **Code**. **Versions** lets you inspect or restore
+   earlier code. Failed builds leave the last working version in place.
+   Restoring keeps your preview records and leaves deployments alone.
+4. In **Release**, download a ZIP and run `node server.mjs` in the unpacked
+   directory, or deploy privately on the app host. For a deployment, choose
+   **Show private link**. Anyone on that computer with the link can edit
+   the deployed data. The link only works on that computer. Stopping the
+   host stops its deployments. Their separate SQLite files survive a restart.
+5. Optionally, publish to a configured GitHub repository with an initial
+   commit. APAS puts the project under `apps/<app-id>/` on a new branch and
+   opens a draft PR. This can run repository CI. Review before merging.
+   To continue in a regular APAS project, unpack the ZIP in a fresh directory
+   and run `apas` there. Work in that copy is independent of Apps history.
+
+This first stack supports React and TypeScript with a fixed Node.js backend
+and one JSON document of up to 128 KiB per app. Use disposable test data.
+The APAS server relays requests, code and preview data. The selected model
+receives your brief, source, sample data, checks and repair context. Saved
+records stay out of model requests and exports. Keep secrets out of prompts,
+code and samples. Review generated code and check behavior yourself before
+using it with real data. Public hosting, arbitrary backend code and
+multi-user app accounts are outside this first version.
 
 ## Run a task from a script or another agent
 
@@ -400,6 +495,11 @@ apas --headless          # Run one project without a TUI (debugging)
 apas login               # Sign in to the server
 apas whoami              # Show login status
 apas logout              # Sign out
+
+apas apps setup          # Install the optional local app builder
+apas apps connect --help # Add model or GitHub credentials locally
+apas apps disconnect ID  # Remove a saved connection
+apas apps                # Run the foreground app host
 
 apas config show         # Show configuration
 apas config set KEY VAL  # Set a configuration value

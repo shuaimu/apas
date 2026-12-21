@@ -330,7 +330,7 @@ export default function Home() {
             </button>
             <h1 className="text-xl font-semibold">APAS</h1>
             <span className="text-sm text-gray-500 hidden sm:inline">
-              Claude Code Remote · Web v{WEB_UI_VERSION} · Server v{serverVersion ?? "unknown"} · CLI v{currentProjectCliVersion ?? "unknown"}
+              Projects · Web v{WEB_UI_VERSION} · Server v{serverVersion ?? "unknown"} · CLI v{currentProjectCliVersion ?? "unknown"}
             </span>
           </div>
           <div className="flex items-center gap-1 sm:gap-2">
@@ -581,7 +581,7 @@ export default function Home() {
               {/* About */}
               <div className="pt-2 border-t border-gray-200 dark:border-gray-700">
                 <p className="text-xs text-gray-400 text-center">
-                  APAS - Claude Code Remote Interface
+                  APAS · Apps and coding agents
                 </p>
               </div>
             </div>

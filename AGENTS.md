@@ -89,6 +89,132 @@ The server caches and broadcasts machine, session and pane state. The web UI
 lets a person open panes, talk to them, inspect their diffs, and hand off to a
 PR.
 
+### Apps on an owner's machine
+
+`/code/apps` is the owner-only web workspace. It has its own opt-in
+foreground CLI process. It reads no project checkout, runs no coding-agent
+terminal and grants no autonomous job or recurring-worker permissions.
+Ordinary project registration and the per-user daemon never launch Apps.
+The README covers first use and the feedback board example.
+
+#### Runtime and local storage
+
+- `crates/client-cli/src/app_host.rs` embeds the explicit runtime file list
+  from `packages/app-host/`. Keep the list, lockfile and self-updater's
+  build-relevant path check together. Only `apas apps setup` runs npm and
+  installs Playwright's Chromium. Use Node.js 24+, npm and a non-root user
+  able to run sandboxed Chromium. Setup uses a content-addressed directory
+  and must be repeated when the embedded runtime changes.
+- Choose storage with `--home DIR` or `APAS_APPS_HOME`. The default is
+  `/var/lib/apas/users/<uid>/apps` when provisioned, otherwise
+  `<CLI config directory>/apps/<machine-id>`. Use the same private local
+  directory for every command. Linux rejects NFS and SMB storage. Back up
+  the directory securely with the host stopped. Keep `host-id` with the
+  databases. Replacing it changes app links and the storage namespace.
+- One exclusive host lock covers the process and shutdown. A separate lock
+  serializes local connection changes. The host starts an outbound socket
+  to `/ws/apps` using a regular APAS account token on a secure origin, or
+  loopback for local development. It opens storage only after the server
+  verifies the owner. A subdirectory per server origin, account and host
+  holds `studio.sqlite`, the optional private `connections.json` and
+  one `<app-id>.sqlite` per deployed app. Do not commit these files.
+- `apas apps connect` reads secrets at a hidden terminal prompt or from
+  stdin. It atomically replaces the owner's file, mode 0600. These are
+  plaintext secrets protected by OS file permissions. Keep other users and
+  untrusted processes out of that OS account. Saved changes are picked up
+  while the host runs. Replacing a connection invalidates its opaque revision
+  and blocks further requests using the old selection. An in-flight call can
+  still finish. `disconnect` removes the local entry. It cannot revoke a key
+  at the provider or clear a separate environment variable.
+- Environment defaults are opt-in. Pair `APAS_APPS_OPENAI_MODEL` with
+  `OPENAI_API_KEY`, or `APAS_APPS_ANTHROPIC_MODEL` with `ANTHROPIC_API_KEY`.
+  `APAS_APPS_LOCAL_MODEL` enables a loopback chat-completions endpoint.
+  `APAS_APPS_LOCAL_URL` and `APAS_APPS_LOCAL_KEY` are optional. For GitHub
+  set `APAS_APPS_GITHUB_TOKEN` and a comma-separated `APAS_APPS_REPOS` of
+  `owner/repository` names. Saved connections take precedence on matching IDs.
+  `apas apps --connections FILE` instead reads only that private JSON file at
+  startup. It accepts a `models` array of `{id,api,model,key,url}` records
+  and optional `github` with `token` and `repositories`. APIs are `openai`,
+  `anthropic` and `local`. Only local accepts a configurable endpoint.
+  Environment or explicit file changes require a host restart.
+
+#### Routing, execution and delivery
+
+The Apps router in `crates/server/src/routes/apps.rs` lists live hosts at
+`GET /projects/apps` and forwards an allowlisted JSON action at
+`POST /projects/apps/<connection-id>`. The in-memory registry lives on one
+server process. Route HTTP and WebSocket traffic to the same instance. The
+active account and exact connection must match. A project share or cluster
+membership conveys no Apps access. HTTP requests are bounded to 256 KiB,
+replies to 4 MiB and waits to 40 seconds. Writes never replay on reconnect.
+Lost replies require a refresh and inspection of the original run or release.
+The APAS server can see relayed source, prompts, records and private deployment
+links. Trust the server and protect the transport. Never log payloads.
+
+`packages/app-host/builder.mjs` runs at most two builds per host and one per
+app. A request allows one to three model calls, up to 12,000 output tokens per
+call and five minutes total. Reported usage may be incomplete. Only a failed
+candidate consumes a repair attempt. Provider transport failures stop the
+build. A disconnect interrupts active builds. Startup records abandoned work
+without repeating it. Apps keeps the brief, versioned source, checks,
+screenshots, run history, publication records and preview data on local disk.
+
+The model supplies TSX, CSS, synthetic seed data and a bounded list of
+browser interactions. esbuild transforms TSX in memory. Only the fixed React
+bootstrap uses the bundler's filesystem resolver. The host runs no commands
+or dependency installs from app content. Sandboxed Chromium drives the
+opaque preview on fresh data at 1280×800 and 375×812. An outer frame policy
+blocks navigation and a dedicated message port supports saving one JSON
+document up to 128 KiB. Current version and data revision guard each save.
+Existing checks survive a change unless the owner explicitly retires them.
+Source edits require all existing checks and make no model calls. Successful
+checks establish those interactions on sample data only. Treat generated
+code as untrusted and use disposable preview records.
+
+ZIP downloads and GitHub drafts carry source, sample data and a portable
+Node service. Publishing needs explicit confirmation and a configured
+repository. It creates `apas/app-<uuid>-v<number>` and a draft PR. Repository
+CI can run. An uncertain result stays recorded and **Check GitHub** reads
+the existing PR state without another push. Inspect the recorded branch
+manually if no unique PR matches. Deployment starts only on `127.0.0.1`
+with separate data and a fresh bearer link. Only **Show private link**
+retrieves it. Routine status responses omit the link. Stopping the host ends its
+deployments. Restoring preview code leaves existing deployments unchanged.
+
+#### Development and rollout
+
+Build the CLI and server with `cargo build -p apas -p apas-server`. From
+`packages/app-host`, run `npm ci --ignore-scripts`, `npm run browser`,
+`npm test` and `npm audit`. The browser integration test expects a local
+web build. Use two free loopback ports and run the following from the repo
+root with the protocol and web dependencies installed.
+
+```bash
+# First terminal
+cd packages/web
+export NEXT_PUBLIC_API_URL=http://127.0.0.1:54451
+export NEXT_PUBLIC_WS_URL=ws://127.0.0.1:54451
+npm run build
+npm start -- --hostname 127.0.0.1 --port 57009
+
+# Second terminal
+cd packages/app-host
+APAS_TEST_PORT=54451 APAS_TEST_WEB=http://127.0.0.1:57009 node test/browser.mjs
+```
+
+The test starts the real server and CLI with temporary config and data.
+It uses a controlled loopback model. Set `APAS_BIN_DIR` for another binary
+directory and `APAS_TEST_SHOTS` for screenshots and the verified ZIP export.
+The package tests simulate GitHub and hosted provider responses.
+None of these checks calls a paid
+model, writes a real repository or qualifies job execution. Use the normal
+web test environment without the loopback URL overrides for Vitest.
+
+Roll out the server routes, web UI and optional CLI in that order. The
+existing nginx `/ws/` and `/projects/` locations cover the transport.
+Rollback starts by stopping the host and retaining its storage. Remove
+client access before removing the routes. No worker policy changes apply.
+
 ### CLI tasks in interactive terminal tabs
 
 `apas run --provider codex --prompt "..." --json` creates an ordinary
@@ -636,12 +762,14 @@ apas/
 │       └── Cargo.toml
 │
 ├── packages/
+│   ├── app-host/        # Optional local Apps runtime embedded by the CLI
 │   └── web/             # Next.js web frontend
 │       ├── src/
 │       │   ├── app/
 │       │   │   ├── layout.tsx
 │       │   │   └── page.tsx
 │       │   ├── components/
+│       │   │   ├── apps/              # Build, preview, checks, versions and release
 │       │   │   ├── overview/         # The Overview page and its shared parts
 │       │   │   ├── workers/          # Responsibilities, backlog and exact-run results
 │       │   │   ├── tabs/             # Pane tabs, task bars, diff modal

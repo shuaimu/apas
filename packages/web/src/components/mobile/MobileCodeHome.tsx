@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  LayoutGrid,
   ChevronRight,
   MoreHorizontal,
   Plus,
@@ -663,6 +665,9 @@ export function MobileCodeHome({
           <h1 className="text-[1.35rem] font-extrabold tracking-tight">Coding sessions</h1>
           <p className="mt-0.5 text-sm text-[#686873] dark:text-[#aaaab6]">Active work and recent outcomes</p>
         </div>
+        <Link href="/code/apps" aria-label="Apps" className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#dddde5] bg-white px-3 text-sm font-semibold shadow-sm dark:border-[#303039] dark:bg-[#1b1b21]">
+          <LayoutGrid aria-hidden="true" className="h-4 w-4 text-indigo-600 dark:text-indigo-300" /> Apps
+        </Link>
         <div className="relative shrink-0">
           <button
             ref={actionsButtonRef}

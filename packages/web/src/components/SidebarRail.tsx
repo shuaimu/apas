@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { ChevronsRight, Plus, Server } from "lucide-react";
+import { LayoutGrid, ChevronsRight, Plus, Server } from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 import { useStore } from "@/lib/store";
 import {
@@ -80,6 +80,9 @@ export function SidebarRail({ onExpand }: SidebarRailProps) {
             ))}
           </Fragment>
         ))}
+        <Link href="/code/apps" aria-label="Apps" title="Apps" className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl text-indigo-600 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-gray-800">
+          <LayoutGrid aria-hidden="true" className="h-5 w-5" />
+        </Link>
         <button
           type="button"
           onClick={() => setNewProjectOpen(true)}
