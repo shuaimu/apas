@@ -21,7 +21,7 @@
   "packageManager": "pnpm@10.28.0",
   "overrides": {
     "@tailwindcss/typography": {
-      "postcss-selector-parser": "7.1.6"
+      "postcss-selector-parser": "7.1.8"
     },
     "vite": {
       "esbuild": "0.28.1"
@@ -35,7 +35,7 @@
   },
   "pnpm": {
     "overrides": {
-      "@tailwindcss/typography>postcss-selector-parser": "7.1.6",
+      "@tailwindcss/typography>postcss-selector-parser": "7.1.8",
       "vite>esbuild": "0.28.1",
       "js-yaml@>=4.0.0 <4.3.2": ">=4.3.2",
       "eslint-plugin-react-hooks>zod": "4.6.6",

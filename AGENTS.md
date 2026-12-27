@@ -867,10 +867,10 @@ audits. Keep both lockfiles patched and verify both complete dependency graphs,
 including development dependencies, before deployment.
 
 Typography currently pins the vulnerable `postcss-selector-parser` 6.x line.
-The scoped npm and pnpm overrides select 7.1.6; both lockfiles also carry
-patched `source-map-js` and `sharp` resolutions. Do not remove those fixes
-without clean full-graph audits or use the audit tool's forced typography
-downgrade as a substitute.
+The scoped npm and pnpm overrides select [7.1.8](https://github.com/advisories/GHSA-67xj-gfww-g738).
+Both lockfiles also carry patched `source-map-js` and `sharp` resolutions.
+Keep those fixes until full audits pass without them. Avoid the audit tool's
+forced typography downgrade.
 
 ### CLI build target (static musl)
 
