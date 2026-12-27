@@ -741,6 +741,45 @@ again on the host. Eleven addresses answered `200` with no redirect, 20
 referenced static assets `200`, and the served page and stylesheet carry the
 touch-layout script and rules.
 
+### Mobile conversation positions
+
+The phone browser and native app remember the reading position and whether
+to follow live output separately for each session and pane. Save the position
+while that pane owns the scroll view. By the time a cleanup runs, a shared
+view may already show the next pane. Empty or hidden views must not save
+zero over a position. Retry an offset that partial history cannot reach
+until more content arrives or the reader scrolls.
+
+On the web, `MobileActivityLog` keeps the current positions in memory and
+uses the existing `apas_mobile_activity_scroll:<session>:<pane>` entries on
+reopen. `MobileSessionActivity` retains expanded cards and the start of the
+loaded history while the reader visits other panes. On native,
+`useConversationScroll` gives recent scrolls priority over late SQLite
+reads. A deep link positions the list on entry. Once the person switches
+panes, their own reading position takes precedence.
+
+**Released 2026-12-27.** The fix at `4dc7b99` shipped with the selector
+parser patch at `457fc36`. Web release `20261227T182640Z`, version
+**26.12.13**, went live at 18:29 UTC. The previous web and protocol pair
+is under `/opt/apas/backups/deploy-20261227T182640Z`. All 231 prior static
+files were retained. The server, nginx and project daemons stayed running.
+All nine project instances and both APAS terminal identities were unchanged.
+
+The iOS and Android update for runtime `0.1.0` went to the existing Expo
+`development` channel at 18:32 UTC. The update group is
+`d329b347-eb8f-420e-8b2e-4b05229b068f`. The previous group for rollback is
+`9b192ff7-a8a5-4a96-b4bf-a72a6c323e29`. Export with both `--platform ios`
+and `--platform android`, then publish the exported directory with
+`--skip-bundler`. Expo's default all-platform export also attempts a web
+build, which this native package does not provide.
+
+Clean npm and pnpm installs each passed 1,777 web tests. The three local
+dependency audits and both production npm audits were clean. Native passed
+152 tests, lint and typecheck. Chromium and WebKit exercised the public
+web bundle with synthetic conversations at 320, 390 and 768 px. Both Expo
+manifests, bundles and all 50 supporting assets matched the release.
+No physical phone or app store release was involved.
+
 ## Project Structure
 
 ```
