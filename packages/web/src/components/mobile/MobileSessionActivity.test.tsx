@@ -466,70 +466,164 @@ describe("MobileSessionActivity", () => {
     expect(screen.queryByRole("button", { name: "Codex 3 · working" })).toBeNull();
   });
 
-  it("opens a new conversation at the newest activity", () => {
-    const scrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
-    const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
-    Object.defineProperty(HTMLElement.prototype, "scrollHeight", { configurable: true, get: () => 1000 });
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 200 });
-    try {
-      renderActivity();
-      expect((screen.getByRole("log", { name: "Conversation activity" }) as HTMLDivElement).scrollTop).toBe(800);
-    } finally {
-      if (scrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", scrollHeight);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
-      if (clientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
-    }
-  });
+  describe("conversation position", () => {
+    const log = () => screen.getByRole("log", { name: "Conversation activity" });
+    const select = (id: number) => fireEvent.click(screen.getByRole("button", { name: `Codex ${id}` }));
+    const readAt = (top: number) => {
+      const element = log();
+      element.scrollTop = top;
+      fireEvent.scroll(element);
+    };
 
-  it("restores the remembered position instead of returning to the oldest activity", () => {
-    localStorage.setItem("apas_mobile_activity_scroll:session-a:3", JSON.stringify({
-      scrollTop: 275,
-      followNewest: false,
-    }));
-    const scrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
-    const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
-    Object.defineProperty(HTMLElement.prototype, "scrollHeight", { configurable: true, get: () => 1000 });
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 200 });
-    try {
-      renderActivity();
-      expect((screen.getByRole("log", { name: "Conversation activity" }) as HTMLDivElement).scrollTop).toBe(275);
-    } finally {
-      if (scrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", scrollHeight);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
-      if (clientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
-    }
-  });
+    beforeEach(() => {
+      vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(1000);
+      vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(200);
+    });
 
-  it("restores the conversation position after returning from Raw terminal", async () => {
-    const scrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
-    const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
-    Object.defineProperty(HTMLElement.prototype, "scrollHeight", { configurable: true, get: () => 1000 });
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 200 });
-    try {
+    it("opens a new conversation at the newest activity", () => {
+      renderActivity();
+      expect(log().scrollTop).toBe(800);
+    });
+
+    it("restores the remembered position instead of returning to the oldest activity", () => {
+      localStorage.setItem("apas_mobile_activity_scroll:session-a:3", JSON.stringify({
+        scrollTop: 275,
+        followNewest: false,
+      }));
+      renderActivity();
+      expect(log().scrollTop).toBe(275);
+    });
+
+    it("retries a saved offset when the initial history is too short to reach it", () => {
+      localStorage.setItem("apas_mobile_activity_scroll:session-a:3", JSON.stringify({
+        scrollTop: 600,
+        followNewest: false,
+      }));
+      const height = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(300);
+      renderActivity();
+      expect(log().scrollTop).toBe(100);
+      fireEvent.scroll(log());
+      height.mockReturnValue(1700);
+      act(() => useStore.setState({ paneMessages: {
+        "3": [message({ id: "earlier" }), message({ id: "message-a" })],
+      } }));
+      expect(log().scrollTop).toBe(600);
+    });
+
+    it("keeps each pane's reading position through rapid switches and an empty conversation", () => {
+      seedStore({
+        paneConfigs: [3, 4, 5].map((pane_id) => pane({ pane_id })),
+        paneMessages: {
+          "3": [message({ id: "three" })],
+          "4": [message({ id: "four" })],
+          "5": [],
+        },
+      });
+      renderActivity();
+      readAt(275);
+      select(4);
+      expect(log().scrollTop).toBe(800);
+      readAt(580);
+      select(3);
+      expect(log().scrollTop).toBe(275);
+      select(4);
+      expect(log().scrollTop).toBe(580);
+
+      // Switch before the debounced save. The next pane's loading state
+      // must not replace a reading position with zero.
+      readAt(335);
+      select(5);
+      readAt(0);
+      select(4);
+      expect(log().scrollTop).toBe(335);
+      expect(localStorage.getItem("apas_mobile_activity_scroll:session-a:5")).toBeNull();
+
+      cleanup();
+      renderActivity();
+      expect(log().scrollTop).toBe(335);
+      select(3);
+      expect(log().scrollTop).toBe(275);
+    });
+
+    it("preserves each pane's follow setting when new replies arrive in the background", () => {
+      const three = [message({ id: "three" })];
+      const four = [message({ id: "four" })];
+      seedStore({
+        paneConfigs: [pane({ pane_id: 3 }), pane({ pane_id: 4 })],
+        paneMessages: { "3": three, "4": four },
+      });
+      renderActivity();
+      readAt(300);
+      select(4);
+      readAt(780);
+      select(3);
+      vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(1500);
+      act(() => useStore.setState({ paneMessages: {
+        "3": [...three, message({ id: "reply-3" })],
+        "4": [...four, message({ id: "reply-4" })],
+      } }));
+      expect(log().scrollTop).toBe(300);
+      select(4);
+      expect(log().scrollTop).toBe(1300);
+      select(3);
+      expect(log().scrollTop).toBe(300);
+    });
+
+    it("keeps older and expanded cards above the reading position across pane switches", () => {
+      const history = Array.from({ length: 82 }, (_, i) =>
+        message({ id: String(i), content: i === 2 ? "Expandable reply\nMore detail" : `Turn ${i}.` }));
+      seedStore({
+        paneConfigs: [pane({ pane_id: 3 }), pane({ pane_id: 4 })],
+        paneMessages: { "3": history },
+      });
+      renderActivity();
+      expect(screen.queryByText("Turn 0.")).toBeNull();
+      const reply = () => screen.getByRole("button", { name: /Expandable reply/ });
+      fireEvent.click(reply());
+      readAt(300);
+      select(4);
+      act(() => useStore.setState({ paneMessages: { "3": [...history, message({ id: "new" })] } }));
+      select(3);
+      expect(reply().getAttribute("aria-expanded")).toBe("true");
+      expect(log().scrollTop).toBe(300);
+      fireEvent.click(screen.getByText("Show earlier loaded activity"));
+      readAt(175);
+      select(4);
+      select(3);
+      expect(screen.getByText("Turn 0.")).toBeTruthy();
+      expect(log().scrollTop).toBe(175);
+    });
+
+    it("ignores scroll events while hidden and works without persistent storage", () => {
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("storage unavailable"); });
+      seedStore({
+        paneConfigs: [pane({ pane_id: 3 }), pane({ pane_id: 4 })],
+        paneMessages: { "3": [message({ id: "three" })], "4": [message({ id: "four" })] },
+      });
+      renderActivity();
+      readAt(310);
+      const hidden = log();
+      fireEvent.click(screen.getByRole("button", { name: "Project overview" }));
+      hidden.scrollTop = 0;
+      fireEvent.scroll(hidden);
+      select(4);
+      select(3);
+      expect(log().scrollTop).toBe(310);
+    });
+
+    it("restores the conversation position after returning from Raw terminal", async () => {
       seedStore({
         paneConfigs: [pane({ pane_id: 9, kind: "terminal", label: "Codex TTY" })],
         paneMessages: { "9": [message({ id: "terminal-message" })] },
       });
       renderActivity();
-      const activity = await screen.findByRole("log", { name: "Conversation activity" }) as HTMLDivElement;
-      activity.scrollTop = 275;
-      fireEvent.scroll(activity);
-
+      readAt(275);
       fireEvent.click(screen.getByRole("button", { name: "More actions" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open raw terminal" }));
+      fireEvent.click(screen.getByRole("button", { name: "Open raw terminal" }));
       expect(await screen.findByRole("region", { name: "Mobile terminal" })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: /Conversation/ }));
-
-      const restored = await screen.findByRole("log", { name: "Conversation activity" }) as HTMLDivElement;
-      expect(restored.scrollTop).toBe(275);
-    } finally {
-      if (scrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", scrollHeight);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
-      if (clientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight);
-      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
-    }
+      expect(log().scrollTop).toBe(275);
+    });
   });
 
   it("shows only the selected pane and restores the last selected pane", async () => {

@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -90,6 +90,7 @@ import {
   MobileAutopilotStopSheet,
   MobileAutopilotTerminalNotice,
 } from "./MobileAutopilot";
+import { MobileActivityLog } from "./MobileActivityLog";
 import { MobileProjectManageSheet } from "./MobileProjectManageSheet";
 import { MobilePaneWorkSummarySheet } from "./MobilePaneWorkSummarySheet";
 import { MobileTerminalKeyBar } from "./MobileTerminalKeyBar";
@@ -121,42 +122,6 @@ const TerminalPane = dynamic(
 
 const MAIN_PANE_ID = 0;
 const INITIAL_ACTIVITY_LIMIT = 80;
-const MOBILE_ACTIVITY_SCROLL_PREFIX = "apas_mobile_activity_scroll:";
-const BOTTOM_FOLLOW_THRESHOLD_PX = 72;
-
-interface SavedActivityScroll {
-  scrollTop: number;
-  followNewest: boolean;
-}
-
-function activityScrollKey(sessionId: string, paneId: number): string {
-  return `${MOBILE_ACTIVITY_SCROLL_PREFIX}${sessionId}:${paneId}`;
-}
-
-function readActivityScroll(sessionId: string, paneId: number): SavedActivityScroll | null {
-  try {
-    const raw = window.localStorage.getItem(activityScrollKey(sessionId, paneId));
-    if (!raw) return null;
-    const saved = JSON.parse(raw) as Partial<SavedActivityScroll>;
-    if (typeof saved.scrollTop !== "number" || !Number.isFinite(saved.scrollTop) || saved.scrollTop < 0) return null;
-    return { scrollTop: saved.scrollTop, followNewest: saved.followNewest === true };
-  } catch {
-    return null;
-  }
-}
-
-function writeActivityScroll(sessionId: string, paneId: number, element: HTMLElement, followNewest: boolean) {
-  if (element.closest("[hidden]")) return;
-  try {
-    window.localStorage.setItem(activityScrollKey(sessionId, paneId), JSON.stringify({
-      scrollTop: element.scrollTop,
-      followNewest,
-    } satisfies SavedActivityScroll));
-  } catch {
-    // Scroll restoration is a convenience; private-mode storage failures
-    // must never take down the conversation.
-  }
-}
 
 interface ActivityItem {
   key: string;
@@ -348,12 +313,16 @@ function parseLaunchProfile(key: string): LaunchOption | null {
 
 function MobileEventCard({
   item,
+  expanded,
+  onToggle,
   answeredQuestions,
   onApprove,
   onReject,
   disabledReason,
 }: {
   item: ActivityItem;
+  expanded: boolean;
+  onToggle: () => void;
   answeredQuestions: Map<string, Record<string, string>>;
   onApprove: (toolCallId: string) => void;
   onReject: (toolCallId: string) => void;
@@ -362,7 +331,6 @@ function MobileEventCard({
    *  refuse an answer, so its decisions are disabled with the reason. */
   disabledReason?: string;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const { message } = item;
   const output = message.outputType;
   const nativeState = useStore((state) => message.sessionId && message.paneId !== undefined &&
@@ -400,7 +368,7 @@ function MobileEventCard({
       <button
         type="button"
         aria-expanded={expandable ? expanded : undefined}
-        onClick={() => expandable && setExpanded((value) => !value)}
+        onClick={() => expandable && onToggle()}
         className="w-full min-w-0 text-left"
       >
         {label && (
@@ -498,7 +466,8 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
   const [selectedPaneId, setSelectedPaneId] = useState<number | null>(null);
   const [followUp, setFollowUp] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
-  const [activityLimit, setActivityLimit] = useState(INITIAL_ACTIVITY_LIMIT);
+  const [activityWindows, setActivityWindows] = useState<Record<string, { limit: number; first?: string }>>({});
+  const [expandedMessages, setExpandedMessages] = useState<Set<string>>(new Set());
   const [terminalPaneId, setTerminalPaneId] = useState<number | null>(null);
   const [mountedTerminal, setMountedTerminal] = useState<{ sessionId: string; paneId: number } | null>(null);
   const [newPaneOpen, setNewPaneOpen] = useState(false);
@@ -528,12 +497,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
   const pendingDeliveries = useStore((state) => state.pendingTerminalDeliveries);
   const dismissTerminalDelivery = useStore((state) => state.dismissTerminalDelivery);
   const [deliveryNow, setDeliveryNow] = useState(() => Date.now());
-  const activityScrollRef = useRef<HTMLDivElement>(null);
-  const restoredScrollContextRef = useRef<string | null>(null);
-  const restoredScrollElementRef = useRef<HTMLDivElement | null>(null);
   const selectedPaneSessionRef = useRef<string | null>(null);
-  const followNewestRef = useRef(true);
-  const saveScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const session = sessions.find((item) => item.id === sessionId);
   const machineProjectTarget = useMemo(
@@ -742,7 +706,31 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
     () => selectedPaneId === null ? [] : planReviewPending.filter((plan) => plan.paneId === selectedPaneId),
     [planReviewPending, selectedPaneId],
   );
-  const visibleActivity = selectedActivity.slice(Math.max(0, selectedActivity.length - activityLimit));
+  const conversationKey = sessionId && selectedPaneId !== null ? `${sessionId}:${selectedPaneId}` : null;
+  // Keep the same cards above a reader's scroll position, even if new
+  // replies would have pushed them out of the latest 80 while away.
+  const activityWindow = conversationKey ? activityWindows[conversationKey] : undefined;
+  const activityLimit = activityWindow?.limit ?? INITIAL_ACTIVITY_LIMIT;
+  const tailStart = Math.max(0, selectedActivity.length - activityLimit);
+  const savedStart = activityWindow?.first ? selectedActivity.findIndex((item) => item.key === activityWindow.first) : -1;
+  const visibleActivity = selectedActivity.slice(savedStart < 0 ? tailStart : Math.min(savedStart, tailStart));
+  const followActivity = (followNewest: boolean) => {
+    const first = followNewest ? undefined : visibleActivity[0]?.key;
+    if (!conversationKey || first === activityWindow?.first) return;
+    setActivityWindows((windows) => ({ ...windows, [conversationKey]: { limit: activityLimit, first } }));
+  };
+  const showEarlier = () => {
+    if (!conversationKey) return;
+    const limit = visibleActivity.length + INITIAL_ACTIVITY_LIMIT;
+    const first = selectedActivity[Math.max(0, selectedActivity.length - limit)]?.key;
+    setActivityWindows((windows) => ({ ...windows, [conversationKey]: { limit, first } }));
+  };
+  const toggleMessage = (key: string) => setExpandedMessages((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
 
   const selectedDeliveries = useMemo(
     () => pendingDeliveries.filter((entry) => entry.sessionId === sessionId && entry.paneId === selectedPaneId),
@@ -762,75 +750,11 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
   );
   const refused = useMemo(() => refusedDeliveries(selectedDeliveries), [selectedDeliveries]);
 
-  const firstVisibleActivityKey = visibleActivity[0]?.key;
-  const lastVisibleActivityKey = visibleActivity.at(-1)?.key;
-
-  const persistActivityScroll = useCallback(() => {
-    if (!sessionId || selectedPaneId === null || !activityScrollRef.current) return;
-    writeActivityScroll(sessionId, selectedPaneId, activityScrollRef.current, followNewestRef.current);
-  }, [selectedPaneId, sessionId]);
-
-  const openRawTerminal = useCallback(() => {
+  const openRawTerminal = () => {
     if (selectedPaneId === null || !sessionId) return;
-    persistActivityScroll();
     setMountedTerminal({ sessionId, paneId: selectedPaneId });
     setTerminalPaneId(selectedPaneId);
-  }, [persistActivityScroll, selectedPaneId, sessionId]);
-
-  const handleActivityScroll = useCallback(() => {
-    const element = activityScrollRef.current;
-    if (!element) return;
-    const distanceFromBottom = element.scrollHeight - element.clientHeight - element.scrollTop;
-    followNewestRef.current = distanceFromBottom <= BOTTOM_FOLLOW_THRESHOLD_PX;
-    if (saveScrollTimerRef.current) clearTimeout(saveScrollTimerRef.current);
-    saveScrollTimerRef.current = setTimeout(() => {
-      saveScrollTimerRef.current = null;
-      persistActivityScroll();
-    }, 150);
-  }, [persistActivityScroll]);
-
-  // Restore before paint so reopening a project never flashes at the oldest
-  // loaded message. A conversation with no saved position starts at newest.
-  useLayoutEffect(() => {
-    const element = activityScrollRef.current;
-    if (!sessionId || selectedPaneId === null || !element || element.closest("[hidden]") || visibleActivity.length === 0) return;
-
-    const scrollContext = `${sessionId}:${selectedPaneId}`;
-
-    if (
-      restoredScrollContextRef.current !== scrollContext
-      || restoredScrollElementRef.current !== element
-    ) {
-      const saved = readActivityScroll(sessionId, selectedPaneId);
-      restoredScrollContextRef.current = scrollContext;
-      restoredScrollElementRef.current = element;
-      followNewestRef.current = saved?.followNewest ?? true;
-      const bottom = Math.max(0, element.scrollHeight - element.clientHeight);
-      element.scrollTop = followNewestRef.current
-        ? bottom
-        : Math.min(saved?.scrollTop ?? bottom, bottom);
-      return;
-    }
-
-    if (followNewestRef.current) {
-      element.scrollTop = Math.max(0, element.scrollHeight - element.clientHeight);
-    }
-  }, [firstVisibleActivityKey, lastVisibleActivityKey, selectedPaneId, sessionId, terminalPaneId, visibleActivity.length]);
-
-  useEffect(() => {
-    const element = activityScrollRef.current;
-    if (!sessionId || selectedPaneId === null || !element) return;
-    const save = () => writeActivityScroll(sessionId, selectedPaneId, element, followNewestRef.current);
-    window.addEventListener("pagehide", save);
-    return () => {
-      window.removeEventListener("pagehide", save);
-      if (saveScrollTimerRef.current) {
-        clearTimeout(saveScrollTimerRef.current);
-        saveScrollTimerRef.current = null;
-      }
-      save();
-    };
-  }, [selectedPaneId, sessionId]);
+  };
 
   const launchOptions = useMemo(() => {
     if (!sessionId) return [];
@@ -852,9 +776,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
   };
 
   const selectPane = (paneId: number) => {
-    persistActivityScroll();
     if (sessionId) writeSelectedPane(sessionId, paneId);
-    setActivityLimit(INITIAL_ACTIVITY_LIMIT);
     setSelectedPaneId(paneId);
     loadPaneMessagesIfNeeded(paneId);
   };
@@ -1123,7 +1045,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
           beneath. Account left entirely — it navigates away from the session,
           and the home screen has it. */}
       <div className="shrink-0 border-b border-[#dedee7] px-4 pt-3 pb-2.5 dark:border-[#383842]">
-        <div className="flex items-center gap-2" onClickCapture={persistActivityScroll}>
+        <div className="flex items-center gap-2">
           <button type="button" aria-label="Back to coding sessions" onClick={onBack} className="-ml-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-[#686873] hover:bg-[#efeff5] dark:text-[#aaaab6] dark:hover:bg-[#25252d]"><ArrowLeft className="h-5 w-5" /></button>
           <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
             {workspace.overviewTab}
@@ -1316,7 +1238,14 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
       )}
       <div hidden={workspace.active || terminalIsOpen} className={workspace.active || terminalIsOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
 
-      <div ref={activityScrollRef} role="log" aria-label="Conversation activity" onScroll={handleActivityScroll} className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
+      <MobileActivityLog
+        conversationKey={conversationKey}
+        visible={!workspace.active && !terminalIsOpen}
+        firstMessage={visibleActivity[0]?.key}
+        lastMessage={visibleActivity.at(-1)?.key}
+        count={visibleActivity.length}
+        onFollowChange={followActivity}
+      >
         {selectedPlanReviews.length > 0 && (
           <div className="mb-3 space-y-2">
             {selectedPlanReviews.map((plan) => {
@@ -1336,7 +1265,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
         )}
 
         {selectedActivity.length > visibleActivity.length && (
-          <button type="button" onClick={() => setActivityLimit((limit) => limit + INITIAL_ACTIVITY_LIMIT)} className="mb-3 w-full rounded-xl border border-[#dedee7] bg-white px-3 py-2 text-xs font-bold dark:border-[#383842] dark:bg-[#1b1b21]">
+          <button type="button" onClick={showEarlier} className="mb-3 w-full rounded-xl border border-[#dedee7] bg-white px-3 py-2 text-xs font-bold dark:border-[#383842] dark:bg-[#1b1b21]">
             Show earlier loaded activity
           </button>
         )}
@@ -1348,7 +1277,21 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
 
         {visibleActivity.length > 0 ? (
           <div className="space-y-2.5">
-            {visibleActivity.map((item) => <MobileEventCard key={item.key} item={item} answeredQuestions={answeredQuestions} onApprove={approve} onReject={reject} disabledReason={readOnlyTabReason(paneConfigs.find((pane) => pane.pane_id === item.paneId)) ?? tabHosts.tabs.get(item.paneId)?.refusal} />)}
+            {visibleActivity.map((item) => {
+              const key = `${sessionId}:${item.key}`;
+              return (
+                <MobileEventCard
+                  key={item.key}
+                  item={item}
+                  expanded={expandedMessages.has(key)}
+                  onToggle={() => toggleMessage(key)}
+                  answeredQuestions={answeredQuestions}
+                  onApprove={approve}
+                  onReject={reject}
+                  disabledReason={readOnlyTabReason(paneConfigs.find((pane) => pane.pane_id === item.paneId)) ?? tabHosts.tabs.get(item.paneId)?.refusal}
+                />
+              );
+            })}
           </div>
         ) : (
           <div className="flex min-h-60 flex-col items-center justify-center px-5 text-center">
@@ -1385,7 +1328,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
             )}
           </div>
         )}
-      </div>
+      </MobileActivityLog>
 
       <div className="shrink-0 border-t border-[#dedee7] bg-[#f7f7fa] p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] dark:border-[#383842] dark:bg-[#111115]">
         {refused.map((entry) => (

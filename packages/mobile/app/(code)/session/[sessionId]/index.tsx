@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, FlatList, type NativeScrollEvent, type NativeSyntheticEvent, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, FlatList, StyleSheet, Text, View } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { applyCodeEvents, type CodeEvent, type MobilePaneSummary, type PaneConfig } from "@apas/protocol";
@@ -9,10 +9,11 @@ import { EventCard } from "@/components/EventCard";
 import { PaneWorkSummarySheet } from "@/components/PaneWorkSummarySheet";
 import { sessionActivityStatus } from "@/components/SessionCard";
 import { EmptyState, ErrorNotice, FormField, OfflineBanner, PrimaryButton, Screen, SecondaryButton, StatusBadge } from "@/components/ui";
+import { useConversationScroll } from "@/components/useConversationScroll";
 import { connectionSupervisor } from "@/connection/runtime";
 import { MutationRefusedError } from "@/connection/supervisor";
 import { useTheme } from "@/design/tokens";
-import { readCachedSnapshot, readConversationPosition, readSelectedConversationPane, saveConversationPosition, saveSelectedConversationPane, type CachedSnapshot, type ConversationPosition } from "@/storage/cache";
+import { readCachedSnapshot, readSelectedConversationPane, saveSelectedConversationPane, type CachedSnapshot } from "@/storage/cache";
 import { paneIsRetiredBot, paneStatusIsPendingAnswer } from "@/state/paneStatus";
 import {
   instancesForSession,
@@ -58,20 +59,11 @@ export default function SessionActivityScreen() {
   const [followUpRequestId, setFollowUpRequestId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
-  const [savedPositionResult, setSavedPositionResult] = useState<{
-    sessionId: string;
-    paneId: number;
-    position: ConversationPosition | null;
-  } | null>(null);
   const initialPaneId = Number(requestedPaneId);
-  const [paneSelection, setPaneSelection] = useState<{ sessionId: string; paneId: number | null }>({
+  const [paneSelection, setPaneSelection] = useState<{ sessionId: string; paneId: number | null; dismissedEventId?: string }>({
     sessionId,
     paneId: Number.isInteger(initialPaneId) && initialPaneId >= 0 ? initialPaneId : null,
   });
-  const timeline = useRef<FlatList<CodeEvent>>(null);
-  const timelineOffset = useRef(0);
-  const followNewest = useRef(true);
-  const restoredPosition = useRef(false);
   const requestedSelection = paneSelection.sessionId === sessionId ? paneSelection.paneId : null;
   const instances = useMemo(() => instancesForSession(session, liveInstances), [liveInstances, session]);
   // Only a connection that negotiated instances keeps the set current enough
@@ -132,10 +124,6 @@ export default function SessionActivityScreen() {
     && (panes.length === 0 || panes.some((pane) => pane.id === desiredPaneId))
     ? desiredPaneId
     : preferredPane?.id ?? null;
-  const savedPosition = savedPositionResult?.sessionId === sessionId
-    && savedPositionResult.paneId === activePaneId
-    ? savedPositionResult.position
-    : undefined;
   const selectedPane = panes.find((pane) => pane.id === activePaneId);
   const selectedConfig = (livePanes ?? bootstrapPanes)?.find((pane) => pane.pane_id === activePaneId);
   const selectedIsRetiredBot = paneIsRetiredBot(selectedConfig);
@@ -153,6 +141,11 @@ export default function SessionActivityScreen() {
     () => activePaneId === null ? [] : events.filter((event) => event.pane_id === activePaneId),
     [activePaneId, events],
   );
+
+  const linkedIndex = eventId && eventId !== paneSelection.dismissedEventId
+    ? conversationEvents.findIndex((event) => event.id === eventId) : -1;
+  const scroll = useConversationScroll(sessionId, activePaneId, conversationEvents.length > 0, linkedIndex >= 0);
+  const { timeline } = scroll;
 
   const ready = connection === "ready";
   const hasSession = Boolean(session);
@@ -212,46 +205,10 @@ export default function SessionActivityScreen() {
   }, [eventId, initialPaneId, sessionId]);
 
   useEffect(() => {
-    if (activePaneId === null) return;
-    restoredPosition.current = false;
-    let active = true;
-    void readConversationPosition(sessionId, activePaneId)
-      .then((position) => {
-        if (active) setSavedPositionResult({ sessionId, paneId: activePaneId, position });
-      })
-      .catch(() => {
-        if (active) setSavedPositionResult({ sessionId, paneId: activePaneId, position: null });
-      });
-    return () => {
-      active = false;
-    };
-  }, [activePaneId, sessionId]);
-
-  useEffect(() => {
-    if (eventId || savedPosition === undefined || conversationEvents.length === 0 || restoredPosition.current) return;
-    restoredPosition.current = true;
-    followNewest.current = savedPosition?.followNewest ?? true;
-    timelineOffset.current = savedPosition?.offset ?? 0;
-    const timer = setTimeout(() => {
-      if (followNewest.current) timeline.current?.scrollToEnd({ animated: false });
-      else timeline.current?.scrollToOffset({ offset: timelineOffset.current, animated: false });
-    }, 0);
+    if (linkedIndex < 0) return;
+    const timer = setTimeout(() => timeline.current?.scrollToIndex({ index: linkedIndex, animated: true, viewPosition: 0.25 }), 50);
     return () => clearTimeout(timer);
-  }, [conversationEvents.length, eventId, savedPosition]);
-
-  useEffect(() => () => {
-    if (activePaneId === null) return;
-    void saveConversationPosition(sessionId, activePaneId, {
-      offset: timelineOffset.current,
-      followNewest: followNewest.current,
-    });
-  }, [activePaneId, sessionId]);
-
-  useEffect(() => {
-    if (!eventId) return;
-    const index = conversationEvents.findIndex((event) => event.id === eventId);
-    if (index >= 0) setTimeout(() => timeline.current?.scrollToIndex({ index, animated: true, viewPosition: 0.25 }), 50);
-  }, [conversationEvents, eventId]);
+  }, [linkedIndex, timeline]);
 
   if (!session) return <Screen><EmptyState title="Session unavailable" body="It may have been deleted or your project access may have changed." /></Screen>;
 
@@ -331,23 +288,8 @@ export default function SessionActivityScreen() {
     }
   };
 
-  const rememberTimelinePosition = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-    timelineOffset.current = Math.max(0, contentOffset.y);
-    followNewest.current = contentSize.height - layoutMeasurement.height - contentOffset.y <= 72;
-  };
-
-  const persistTimelinePosition = () => {
-    if (activePaneId === null) return;
-    void saveConversationPosition(sessionId, activePaneId, {
-      offset: timelineOffset.current,
-      followNewest: followNewest.current,
-    });
-  };
-
   const selectConversationPane = (nextPaneId: number) => {
-    persistTimelinePosition();
-    setPaneSelection({ sessionId, paneId: nextPaneId });
+    setPaneSelection({ sessionId, paneId: nextPaneId, dismissedEventId: eventId });
     void saveSelectedConversationPane(sessionId, nextPaneId);
   };
 
@@ -406,12 +348,13 @@ export default function SessionActivityScreen() {
         <View style={styles.row}><View style={{ flex: 1 }}><Text style={[styles.title, { color: theme.text }]}>{session.project_name ?? "Coding session"}</Text><Text style={{ color: theme.textMuted }}>{sessionHostSummary(session, instances)}</Text></View><StatusBadge label={sessionActivityLabel} tone={sessionActivity === "working" ? "success" : sessionActivity === "pending" ? "warning" : sessionActivity === "offline" ? "danger" : "neutral"} /></View>
         <View style={styles.actions}>
           {summarySupported ? <SecondaryButton disabled={activePaneId === null} onPress={() => setSummaryOpen(true)}>Summary</SecondaryButton> : null}
-          <SecondaryButton disabled={!selectedIsTerminal || !terminalEnabled} onPress={() => { if (!selectedIsTerminal || activePaneId === null) return; persistTimelinePosition(); router.push({ pathname: "/(code)/session/[sessionId]/terminal", params: { sessionId, paneId: String(activePaneId) } }); }}>Raw terminal</SecondaryButton>
+          <SecondaryButton disabled={!selectedIsTerminal || !terminalEnabled} onPress={() => { if (!selectedIsTerminal || activePaneId === null) return; scroll.persist(); router.push({ pathname: "/(code)/session/[sessionId]/terminal", params: { sessionId, paneId: String(activePaneId) } }); }}>Raw terminal</SecondaryButton>
         </View>
       </View>
       {panes.length > 0 ? <View style={styles.panes}><Text style={{ color: theme.textMuted }}>Conversation:</Text>{panes.map((pane) => <SecondaryButton key={pane.id} onPress={() => selectConversationPane(pane.id)}>{`${activePaneId === pane.id ? "✓ " : ""}${pane.displayLabel}${paneChipState(pane.reachability, paneStatuses?.[String(pane.id)])}`}</SecondaryButton>)}</View> : null}
       {selectedIsRetiredBot && selectedConfig && <LegacyBotHistory pane={selectedConfig} project={session.project_id ?? sessionId} />}
       <FlatList
+        key={scroll.key}
         ref={timeline}
         data={conversationEvents}
         keyExtractor={(item) => item.id}
@@ -419,18 +362,20 @@ export default function SessionActivityScreen() {
         initialNumToRender={20}
         maxToRenderPerBatch={15}
         windowSize={9}
-        onScroll={rememberTimelinePosition}
+        onScroll={scroll.remember}
+        onScrollBeginDrag={scroll.onScrollBeginDrag}
         scrollEventThrottle={100}
-        onScrollEndDrag={persistTimelinePosition}
-        onMomentumScrollEnd={persistTimelinePosition}
-        onContentSizeChange={() => {
-          if (restoredPosition.current && followNewest.current && !eventId) {
-            timeline.current?.scrollToEnd({ animated: false });
-          }
-        }}
+        onScrollEndDrag={scroll.persist}
+        onMomentumScrollEnd={scroll.persist}
+        onContentSizeChange={scroll.onContentSizeChange}
         renderItem={({ item }) => <View style={styles.event}><EventCard event={item} expanded={expanded.has(item.id)} onPress={() => setExpanded((current) => { const next = new Set(current); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); return next; })} /><DecisionActions event={item} disabled={!mutationsAllowed() || selectedUnavailable !== null} onRespond={(response, answer) => respondToDecision(item, response, answer)} /></View>}
         ListHeaderComponent={conversationEvents.length ? <SecondaryButton onPress={() => { const first = conversationEvents[0]?.detail as { id?: unknown } | undefined; connectionSupervisor()?.send({ type: "get_session_messages", session_id: sessionId, pane_id: activePaneId, before_id: typeof first?.id === "string" ? first.id : null, limit: 100 }); }}>Load older activity</SecondaryButton> : null}
-        onScrollToIndexFailed={({ index }) => setTimeout(() => timeline.current?.scrollToOffset({ offset: Math.max(0, index * 120), animated: true }), 50)}
+        onScrollToIndexFailed={({ index }) => {
+          const list = timeline.current;
+          setTimeout(() => {
+            if (list === timeline.current) list?.scrollToOffset({ offset: Math.max(0, index * 120), animated: true });
+          }, 50);
+        }}
         ListEmptyComponent={<EmptyState title={connection === "ready" ? "No activity yet" : "No cached activity"} body={connection === "ready" ? "Agent instructions and tool activity for this pane will appear here." : "Reconnect to retrieve this pane's activity."} />}
       />
       <View style={[styles.composer, { borderColor: theme.border, backgroundColor: theme.background }]}> 

@@ -397,6 +397,86 @@ describe("mobile code screens", () => {
     }));
   });
 
+  describe("switching conversations", () => {
+    beforeEach(() => {
+      mockParams = { sessionId: session.id, paneId: "3" };
+      mockReadCachedSnapshot.mockReturnValue(new Promise(() => undefined));
+      useMobileStore.setState({
+        sessions: [session],
+        eventsBySession: { [session.id]: [event(3), { ...event(4), pane_id: 4 }] },
+      });
+    });
+
+    afterEach(() => { jest.restoreAllMocks(); });
+
+    function renderConversation() {
+      const restore = jest.spyOn(FlatList.prototype, "scrollToOffset").mockImplementation(() => {});
+      const newest = jest.spyOn(FlatList.prototype, "scrollToEnd").mockImplementation(() => {});
+      const view = render(<SessionActivityScreen />);
+      const timeline = () => view.UNSAFE_getByType(FlatList);
+      const select = (id: number) => fireEvent.press(view.getByText(`Pane ${id}`));
+      const scrollTo = (y: number, height = 1200) => fireEvent.scroll(timeline(), {
+        nativeEvent: {
+          contentOffset: { x: 0, y },
+          contentSize: { width: 300, height },
+          layoutMeasurement: { width: 300, height: 500 },
+        },
+      });
+      return { newest, restore, scrollTo, select, timeline };
+    }
+
+    it("keeps native scroll positions separate when switching faster than the cache can respond", async () => {
+      // Pane 4's read and the write for pane 3 are both still pending on return.
+      mockReadConversationPosition.mockResolvedValueOnce({ offset: 180, followNewest: false });
+      mockSaveConversationPosition.mockReturnValue(new Promise(() => undefined));
+      const { restore, scrollTo, select, timeline } = renderConversation();
+      await waitFor(() => expect(restore).toHaveBeenCalledWith({ offset: 180, animated: false }));
+
+      // The first native layout fits only part of the saved offset.
+      restore.mockClear();
+      scrollTo(90, 590);
+      timeline().props.onContentSizeChange(300, 1200);
+      expect(restore).toHaveBeenCalledWith({ offset: 180, animated: false });
+      scrollTo(310);
+      select(4);
+      select(3);
+      expect(mockSaveConversationPosition).toHaveBeenCalledWith(session.id, 3, { offset: 310, followNewest: false });
+      expect(mockSaveConversationPosition).not.toHaveBeenCalledWith(session.id, 4, expect.anything());
+      expect(restore).toHaveBeenLastCalledWith({ offset: 310, animated: false });
+    });
+
+    it("respects a deep link on entry and the reader's new position when returning to that pane", async () => {
+      mockParams = { sessionId: session.id, eventId: event(3).id };
+      const jump = jest.spyOn(FlatList.prototype, "scrollToIndex").mockImplementation(() => {});
+      const { restore, scrollTo, select } = renderConversation();
+      await waitFor(() => expect(jump).toHaveBeenCalledWith(expect.objectContaining({ index: 0 })));
+      scrollTo(330);
+      select(4);
+      select(3);
+      expect(restore).toHaveBeenCalledWith({ offset: 330, animated: false });
+    });
+
+    it("ignores a late read once the user has scrolled and follows only the pane left at newest", async () => {
+      let finishRead!: (saved: { offset: number; followNewest: boolean }) => void;
+      mockReadConversationPosition
+        .mockReturnValueOnce(new Promise((resolve) => { finishRead = resolve; }))
+        .mockResolvedValueOnce(null);
+      const { newest, restore, scrollTo, select, timeline } = renderConversation();
+      scrollTo(420);
+      await act(async () => finishRead({ offset: 80, followNewest: false }));
+      expect(restore).not.toHaveBeenCalled();
+      select(4);
+      await waitFor(() => expect(newest).toHaveBeenCalledWith({ animated: false }));
+      select(3);
+      expect(restore).toHaveBeenLastCalledWith({ offset: 420, animated: false });
+      newest.mockClear();
+      timeline().props.onContentSizeChange(300, 1500);
+      expect(newest).not.toHaveBeenCalled();
+      select(4);
+      expect(newest).toHaveBeenCalledWith({ animated: false });
+    });
+  });
+
   it("shows one pane's conversation and restores the last selected pane", async () => {
     const paneThreeEvent = event(30);
     const paneFourEvent = { ...event(40), pane_id: 4, summary: "Pane four only" };
