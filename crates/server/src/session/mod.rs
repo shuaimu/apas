@@ -3354,6 +3354,7 @@ mod pane_roster_pruning_tests {
             managed: false,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }
     }
 
@@ -3604,6 +3605,7 @@ mod tests {
             managed: false,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }
     }
 

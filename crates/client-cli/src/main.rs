@@ -12,6 +12,7 @@ mod auth;
 mod autopilot_prompts;
 mod claude;
 mod claude_session_hook;
+mod codex_instances;
 mod config;
 mod conversation;
 mod daemon_registry;

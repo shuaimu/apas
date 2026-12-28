@@ -118,6 +118,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     Ok(DaemonToServer::AutonomousJob { .. }) => {
                         tracing::warn!("Daemon sent job report before register");
                     }
+                    Ok(
+                        DaemonToServer::CodexInstances { .. }
+                        | DaemonToServer::CodexInstanceReceipt { .. },
+                    ) => {
+                        tracing::warn!("Daemon sent a Codex instance message before register");
+                    }
                     Err(err) => {
                         tracing::warn!("Failed to parse daemon registration message: {}", err);
                     }
@@ -576,6 +582,9 @@ async fn apply_registered_daemon_message(
                 error,
             );
         }
+        // Ignored until the server supports codex_instances_v1. It does not
+        // echo the capability, so no daemon sends either.
+        DaemonToServer::CodexInstances { .. } | DaemonToServer::CodexInstanceReceipt { .. } => {}
         DaemonToServer::ProjectRuntimeStarted {
             request_id,
             project_id,

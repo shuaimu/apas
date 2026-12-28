@@ -2918,6 +2918,10 @@ async fn run_connection(
                                     }
                                 }
                             }
+                            // Ignored until this daemon supports
+                            // codex_instances_v1. It does not advertise the
+                            // capability, so no server sends one.
+                            ServerToDaemon::CodexInstance { .. } => {}
                             ServerToDaemon::Heartbeat => {
                                 let pong = DaemonToServer::Heartbeat {
                                     projects: state.snapshot_projects(),

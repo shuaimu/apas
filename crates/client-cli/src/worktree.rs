@@ -1209,6 +1209,7 @@ mod tests {
             managed: false,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         };
         let mut other = pane(8);
         other.machine_id = Some(other_machine);

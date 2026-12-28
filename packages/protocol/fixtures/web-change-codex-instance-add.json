@@ -1,0 +1,9 @@
+{
+  "type": "change_codex_instance",
+  "machine_id": "50000000-0000-4000-8000-000000000002",
+  "request_id": "codex-instance-2",
+  "action": {
+    "type": "add",
+    "name": "Team login"
+  }
+}

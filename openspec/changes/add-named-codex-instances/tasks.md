@@ -17,13 +17,13 @@ If a part needs a change in another part's file, ask that part's agent for it.
 
 ## 1. Contract
 
-- [ ] 1.1 Add `crates/shared/src/codex_instances.rs` with the constants, `is_codex_instance_id`, `normalize_codex_instance_name` and the types of Decision 6, and export it from `lib.rs`. Derive `JsonSchema` as `autopilot_prompts.rs` does. Write `Debug` for `CodexDeviceCode` by hand so that it prints `[redacted]`
-- [ ] 1.2 In `messages.rs`, add the variants and fields of the table in Decision 6. Payloads that the table boxes are boxed. `PaneConfig.codex_instance` and `AddPane.codex_instance` use `#[serde(default, skip_serializing_if = "Option::is_none")]`
-- [ ] 1.3 Make lists lenient: an instance that does not parse is dropped, and an unknown state reads as `Unknown`
-- [ ] 1.4 Add the skeleton `crates/client-cli/src/codex_instances/mod.rs` with the signatures of Decision 7. `begin_launch` returns the "no longer exists" text, `paths` returns `None`, `is_usable` returns false
-- [ ] 1.5 Make the workspace compile: `codex_instance: None` where a `PaneConfig` or `NewPaneSpec` is built, and an arm for each new variant in every exhaustive match. The arms ignore the message until parts 2 and 3 fill them
-- [ ] 1.6 Fixtures in `packages/protocol/fixtures/`: `server-codex-instances.json` (one signed in by another person, one signed out, one with the viewer's own code), `server-codex-instances-inaccessible.json`, `server-codex-instance-receipt.json`, `web-change-codex-instance-sign-in.json`, `web-change-codex-instance-add.json`, `web-add-pane-codex-instance.json`. Regenerate with `npm run generate` in `packages/protocol`
-- [ ] 1.7 Tests: names (trim, 40 and 41 characters, "default" in any case, control characters), ids (length, upper case, a path), a `PaneConfig` without the field, the redacted `Debug`, a list with one malformed entry, and that the launch profiles and tab types are unchanged
+- [x] 1.1 Add `crates/shared/src/codex_instances.rs` with the constants, `is_codex_instance_id`, `normalize_codex_instance_name` and the types of Decision 6, and export it from `lib.rs`. Derive `JsonSchema` as `autopilot_prompts.rs` does. Write `Debug` for `CodexDeviceCode` by hand so that it prints `[redacted]`
+- [x] 1.2 In `messages.rs`, add the variants and fields of the table in Decision 6. Payloads that the table boxes are boxed. `PaneConfig.codex_instance` and `AddPane.codex_instance` use `#[serde(default, skip_serializing_if = "Option::is_none")]`
+- [x] 1.3 Make lists lenient: an instance that does not parse is dropped, and an unknown state reads as `Unknown`
+- [x] 1.4 Add the skeleton `crates/client-cli/src/codex_instances/mod.rs` with the signatures of Decision 7. `begin_launch` returns the "no longer exists" text, `paths` returns `None`, `is_usable` returns false
+- [x] 1.5 Make the workspace compile: `codex_instance: None` where a `PaneConfig` or `NewPaneSpec` is built, and an arm for each new variant in every exhaustive match. The arms ignore the message until parts 2 and 3 fill them
+- [x] 1.6 Fixtures in `packages/protocol/fixtures/`: `server-codex-instances.json` (one signed in by another person, one signed out, one with the viewer's own code), `server-codex-instances-inaccessible.json`, `server-codex-instance-receipt.json`, `web-change-codex-instance-sign-in.json`, `web-change-codex-instance-add.json`, `web-add-pane-codex-instance.json`. Regenerate with `npm run generate` in `packages/protocol`
+- [x] 1.7 Tests: names (trim, 40 and 41 characters, "default" in any case, control characters), ids (length, upper case, a path), a `PaneConfig` without the field, the redacted `Debug`, a list with one malformed entry, and that the launch profiles and tab types are unchanged
 
 ## 2. Server
 

@@ -613,6 +613,13 @@
             "null"
           ]
         },
+        "codex_instance": {
+          "description": "The Codex instance the new tab runs on\n([`PaneConfig::codex_instance`]); absent for the machine's Default\nlogin. Accepted only for a Codex terminal tab, on a machine whose\nCLI has [`crate::CODEX_INSTANCES_CAPABILITY`], for an instance that\nmachine reports as signed in. An older server ignores it and would\ncreate a Default tab, so a client sends it only after seeing the\ncapability echoed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "goal": {
           "type": [
             "string",
@@ -1930,6 +1937,40 @@
       ]
     },
     {
+      "description": "Change a machine's named Codex instances. Accepted only from a\nconnection that negotiated [`crate::CODEX_INSTANCES_CAPABILITY`]; the\nserver decides from the account's access to that machine who may ask\nfor which action. Answered to the sender only, with one\n[`ServerToWeb::CodexInstanceReceipt`]. A client never resends it.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/CodexInstanceAction"
+        },
+        "machine_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session through which the person reaches the machine. Someone\nwho has only a project share must name one; the machine's owner and\na cluster member need none.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "type": {
+          "type": "string",
+          "const": "change_codex_instance"
+        }
+      },
+      "required": [
+        "type",
+        "machine_id",
+        "request_id",
+        "action"
+      ]
+    },
+    {
       "description": "Liveness probe from the browser. Server echoes\n`ServerToWeb::Heartbeat` so the client can detect silently-stale\nconnections (mobile OS throttling, NAT timeout, swallowed RST)\nwithout depending on `readyState`.",
       "type": "object",
       "properties": {
@@ -2231,6 +2272,122 @@
       "enum": [
         "web",
         "mobile"
+      ]
+    },
+    "CodexInstanceAction": {
+      "description": "One change to a machine's Codex instances\n(`WebToServer::ChangeCodexInstance.action`). The server decides who may ask\nfor each; the daemon checks it again against its list.",
+      "oneOf": [
+        {
+          "description": "Add a signed-out instance. The receipt carries its id.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "add"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "rename"
+            }
+          },
+          "required": [
+            "type",
+            "instance_id",
+            "name"
+          ]
+        },
+        {
+          "description": "Sign out, then remove the instance's directory.",
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "delete"
+            }
+          },
+          "required": [
+            "type",
+            "instance_id"
+          ]
+        },
+        {
+          "description": "Start a device-code sign-in on a signed-out instance.",
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string"
+            },
+            "notice": {
+              "description": "The version of the sign-in notice the person was shown\n([`CODEX_SIGN_IN_NOTICE_VERSION`]).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "sign_in"
+            }
+          },
+          "required": [
+            "type",
+            "instance_id",
+            "notice"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "cancel_sign_in"
+            }
+          },
+          "required": [
+            "type",
+            "instance_id"
+          ]
+        },
+        {
+          "description": "End the instance's tabs on this machine and remove its login.",
+          "type": "object",
+          "properties": {
+            "instance_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "sign_out"
+            }
+          },
+          "required": [
+            "type",
+            "instance_id"
+          ]
+        }
       ]
     },
     "MobileTelemetryEvent": {

@@ -532,3 +532,108 @@ fn open_state_fixtures_populate_the_new_fields() {
     assert_eq!(machines[0].projects[0].open_state, None);
     assert_eq!(machines[0].projects[0].part, None);
 }
+
+/// The Codex instance fixtures carry what they exist to exercise: a login
+/// another person signed in, a signed-out one, the viewer's own code, access
+/// that ended, a refusal, and requests the shared rules accept.
+#[test]
+fn codex_instance_fixtures_populate_the_new_fields() {
+    use shared::{
+        is_codex_instance_id, normalize_codex_instance_name, CodexInstanceAction, CodexSignInState,
+        CODEX_SIGN_IN_NOTICE_VERSION, CODEX_VERIFICATION_URL_PREFIX,
+    };
+
+    let view = |name: &str| match server(name) {
+        ServerToWeb::CodexInstances { view, .. } => *view,
+        other => panic!("{name}: expected CodexInstances, got {other:?}"),
+    };
+    let shown = view("server-codex-instances.json");
+    assert!(shown.accessible && shown.online && shown.supported);
+    assert!(!shown.is_owner && !shown.can_add);
+    assert!(shown.owner_email.is_some());
+    // A malformed entry would be dropped without an error.
+    let [theirs, signed_out, mine] = shown.instances.as_slice() else {
+        panic!("expected three instances, got {}", shown.instances.len());
+    };
+    for instance in &shown.instances {
+        assert!(is_codex_instance_id(&instance.instance_id));
+        assert_eq!(
+            normalize_codex_instance_name(&instance.name),
+            Ok(instance.name.clone())
+        );
+    }
+    assert_eq!(theirs.state, CodexSignInState::SignedIn);
+    assert!(theirs.signed_in_by_email.is_some() && !theirs.signed_in_by_me);
+    assert!(theirs.signed_in_at.is_some());
+    let account = theirs.account.as_ref().expect("account");
+    assert!(account.email.is_some() && account.plan.is_some());
+    let limits = theirs.limits.as_ref().expect("limits");
+    assert!(limits.five_hour.is_some() && limits.seven_day.is_some());
+    assert_eq!(theirs.running_tabs, 2);
+    assert!(!theirs.can_sign_in && !theirs.can_sign_out);
+    assert_eq!(signed_out.state, CodexSignInState::SignedOut);
+    assert!(signed_out.can_sign_in && signed_out.signing_in.is_none());
+    let signing_in = mine.signing_in.as_ref().expect("signing in");
+    assert!(signing_in.mine && mine.can_cancel);
+    let code = signing_in.code.as_ref().expect("code");
+    assert!(code
+        .verification_url
+        .starts_with(CODEX_VERIFICATION_URL_PREFIX));
+    assert!(!format!("{:?}", server("server-codex-instances.json")).contains(&code.user_code));
+
+    let ended = view("server-codex-instances-inaccessible.json");
+    assert!(!ended.accessible && ended.instances.is_empty());
+    assert_eq!(ended.owner_email, None);
+
+    match server("server-codex-instance-receipt.json") {
+        ServerToWeb::CodexInstanceReceipt {
+            request_id,
+            accepted,
+            reason,
+            instance_id,
+            ..
+        } => {
+            assert_eq!(request_id, "codex-instance-1");
+            assert!(!accepted);
+            assert!(reason.is_some());
+            assert_eq!(instance_id.as_ref(), Some(&signed_out.instance_id));
+        }
+        other => panic!("expected CodexInstanceReceipt, got {other:?}"),
+    }
+
+    let request = |name: &str| match web(name) {
+        WebToServer::ChangeCodexInstance {
+            session_id, action, ..
+        } => (session_id, action),
+        other => panic!("{name}: expected ChangeCodexInstance, got {other:?}"),
+    };
+    let (session_id, action) = request("web-change-codex-instance-sign-in.json");
+    assert!(session_id.is_some());
+    assert_eq!(
+        action,
+        CodexInstanceAction::SignIn {
+            instance_id: signed_out.instance_id.clone(),
+            notice: CODEX_SIGN_IN_NOTICE_VERSION,
+        }
+    );
+    let (session_id, action) = request("web-change-codex-instance-add.json");
+    assert_eq!(session_id, None);
+    assert_eq!(
+        action,
+        CodexInstanceAction::Add {
+            name: theirs.name.clone(),
+        }
+    );
+
+    match web("web-add-pane-codex-instance.json") {
+        WebToServer::AddPane {
+            codex_instance,
+            machine_id,
+            ..
+        } => {
+            assert_eq!(codex_instance.as_ref(), Some(&theirs.instance_id));
+            assert!(machine_id.is_some());
+        }
+        other => panic!("expected AddPane, got {other:?}"),
+    }
+}

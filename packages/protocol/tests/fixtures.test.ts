@@ -140,13 +140,15 @@ describe("Rust protocol golden fixtures", () => {
     expect(validateServerMessage(registration).errors).toEqual([]);
     expect(validate(registration), JSON.stringify(validate.errors)).toBe(true);
 
-    // The one frame that schema cannot read is the new one, which is why the
-    // server sends it only to viewers that negotiated project_open_state_v1.
-    // Every other frame in the fixtures is one an older viewer can be sent.
+    // The frames that schema cannot read are the ones added since, which is
+    // why the server sends them only to viewers that negotiated
+    // project_open_state_v1 or codex_instances_v1. Every other frame in the
+    // fixtures is one an older viewer can be sent.
+    const gated = ["project_open_state", "codex_instances", "codex_instance_receipt"];
     const newFrames: string[] = [];
     for (const name of readdirSync(fixturesDirectory).filter((value) => value.startsWith("server-") && value.endsWith(".json"))) {
       const frame = read(name);
-      if (frame.type === "project_open_state") {
+      if (gated.includes(frame.type)) {
         newFrames.push(name);
         expect(validate(frame), name).toBe(false);
       } else {
@@ -154,6 +156,9 @@ describe("Rust protocol golden fixtures", () => {
       }
     }
     expect(newFrames.sort()).toEqual([
+      "server-codex-instance-receipt.json",
+      "server-codex-instances-inaccessible.json",
+      "server-codex-instances.json",
       "server-project-open-state-closed.json",
       "server-project-open-state-not-recorded.json",
       "server-project-open-state-refused.json",
@@ -201,6 +206,60 @@ describe("Rust protocol golden fixtures", () => {
     expect(validateServerMessage(withProject({ other_hosts: [{ hostname: "zoo-005" }] })).valid).toBe(false);
     const sessions = read("server-sessions-open-state.json");
     expect(validateServerMessage({ ...sessions, sessions: [{ ...sessions.sessions[0], open_state: "ajar" }] }).valid).toBe(false);
+  });
+
+  it("keeps an older viewer connected: its schema accepts a tab on a named Codex instance", async () => {
+    const { default: Ajv2020 } = await import("ajv/dist/2020.js");
+    const legacySchema = JSON.parse(readFileSync(
+      fileURLToPath(new URL("./legacy/server-to-web.pre-open-state.schema.json", import.meta.url)), "utf8"));
+    const validate = new Ajv2020({ allErrors: true, strict: false }).compile(legacySchema);
+    expect(legacySchema.$defs.PaneConfig.properties.codex_instance).toBeUndefined();
+    const roster = JSON.parse(readFileSync(`${fixturesDirectory}/server-pane-list-instances.json`, "utf8"));
+    const named = { ...roster, panes: roster.panes.map((pane: object) => ({ ...pane, codex_instance: "0a1b2c3d4e5f" })) };
+    // The roster goes to every viewer, so the id needs no viewer capability.
+    expect(validate(named), JSON.stringify(validate.errors)).toBe(true);
+    expect(validateServerMessage(named).errors).toEqual([]);
+    expect(validateServerMessage({ ...named, panes: [{ ...named.panes[0], codex_instance: 7 }] }).valid).toBe(false);
+  });
+
+  it("parses each Codex instance change and refuses an invented one", () => {
+    const signIn = JSON.parse(readFileSync(`${fixturesDirectory}/web-change-codex-instance-sign-in.json`, "utf8"));
+    const instance_id = signIn.action.instance_id;
+    const withAction = (action: object) => validateClientMessage({ ...signIn, action });
+    for (const action of [
+      { type: "add", name: "Team login" },
+      { type: "rename", instance_id, name: "Spare" },
+      { type: "delete", instance_id },
+      { type: "sign_in", instance_id, notice: 1 },
+      { type: "cancel_sign_in", instance_id },
+      { type: "sign_out", instance_id },
+    ]) {
+      expect(withAction(action).errors, action.type).toEqual([]);
+    }
+    // A sign-in says which notice the person was shown.
+    expect(withAction({ type: "sign_in", instance_id }).valid).toBe(false);
+    expect(withAction({ type: "sign_in_with_token", instance_id }).valid).toBe(false);
+    expect(withAction({ type: "sign_out" }).valid).toBe(false);
+    const { session_id: _sessionId, ...withoutSession } = signIn;
+    expect(validateClientMessage(withoutSession).errors).toEqual([]);
+    const { machine_id: _machineId, ...withoutMachine } = signIn;
+    expect(validateClientMessage(withoutMachine).valid).toBe(false);
+  });
+
+  it("reads a machine's Codex instances with the code on the viewer's own sign-in only", () => {
+    const frame = JSON.parse(readFileSync(`${fixturesDirectory}/server-codex-instances.json`, "utf8"));
+    const [theirs, signedOut, mine] = frame.view.instances;
+    expect([theirs.state, theirs.signed_in_by_me, theirs.signing_in]).toEqual(["signed_in", false, undefined]);
+    expect([signedOut.state, signedOut.can_sign_in, signedOut.signing_in]).toEqual(["signed_out", true, undefined]);
+    expect(mine.signing_in.mine).toBe(true);
+    expect(mine.signing_in.code.verification_url.startsWith("https://auth.openai.com/")).toBe(true);
+
+    const withInstance = (instance: object) => validateServerMessage({ ...frame, view: { ...frame.view, instances: [instance] } });
+    // Someone else's sign-in under way, and one Codex has not answered yet.
+    expect(withInstance({ ...signedOut, signing_in: { mine: false } }).errors).toEqual([]);
+    // A flag that is missing is not a permission that is refused.
+    const { can_sign_out: _canSignOut, ...withoutFlag } = theirs;
+    expect(withInstance(withoutFlag).valid).toBe(false);
   });
 
   it("parses each saved-prompt change and refuses an invented one", () => {

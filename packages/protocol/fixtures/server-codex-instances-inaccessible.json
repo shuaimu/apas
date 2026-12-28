@@ -1,0 +1,12 @@
+{
+  "type": "codex_instances",
+  "machine_id": "50000000-0000-4000-8000-000000000002",
+  "view": {
+    "accessible": false,
+    "online": false,
+    "supported": false,
+    "is_owner": false,
+    "can_add": false,
+    "instances": []
+  }
+}

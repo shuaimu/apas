@@ -1,0 +1,74 @@
+{
+  "type": "codex_instances",
+  "machine_id": "50000000-0000-4000-8000-000000000002",
+  "view": {
+    "accessible": true,
+    "online": true,
+    "supported": true,
+    "is_owner": false,
+    "owner_email": "owner@example.com",
+    "can_add": false,
+    "instances": [
+      {
+        "instance_id": "0a1b2c3d4e5f",
+        "name": "Team login",
+        "state": "signed_in",
+        "signed_in_by_email": "colleague@example.com",
+        "signed_in_by_me": false,
+        "signed_in_at": "2026-12-28T17:00:00Z",
+        "account": {
+          "email": "colleague@example.net",
+          "plan": "plus"
+        },
+        "limits": {
+          "five_hour": {
+            "utilization": 0.42,
+            "resets_at": "2026-12-28T20:00:00Z"
+          },
+          "seven_day": {
+            "utilization": 0.1
+          },
+          "fetched_at": "2026-12-28T17:55:00Z"
+        },
+        "running_tabs": 2,
+        "can_sign_in": false,
+        "can_cancel": false,
+        "can_sign_out": false,
+        "can_rename": false,
+        "can_delete": false
+      },
+      {
+        "instance_id": "1b2c3d4e5f6a",
+        "name": "Spare",
+        "state": "signed_out",
+        "signed_in_by_me": false,
+        "running_tabs": 0,
+        "can_sign_in": true,
+        "can_cancel": false,
+        "can_sign_out": false,
+        "can_rename": false,
+        "can_delete": false
+      },
+      {
+        "instance_id": "2c3d4e5f6a7b",
+        "name": "Mine",
+        "state": "signed_out",
+        "signed_in_by_me": false,
+        "running_tabs": 0,
+        "signing_in": {
+          "mine": true,
+          "code": {
+            "verification_url": "https://auth.openai.com/codex/device",
+            "user_code": "WXYZ-12345",
+            "expires_at": "2026-12-28T18:15:00Z"
+          }
+        },
+        "can_sign_in": false,
+        "can_cancel": true,
+        "can_sign_out": false,
+        "can_rename": false,
+        "can_delete": false
+      }
+    ]
+  }
+}

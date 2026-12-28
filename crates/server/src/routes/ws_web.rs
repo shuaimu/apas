@@ -344,6 +344,7 @@ fn infer_panes_from_messages(
                 managed: false,
                 machine_id: None,
                 hostname: None,
+                codex_instance: None,
             }
         })
         .collect()
@@ -3300,6 +3301,7 @@ impl NewPaneSpec {
             managed: self.managed,
             machine_id,
             hostname,
+            codex_instance: None,
         }
     }
 }
@@ -4170,6 +4172,7 @@ mod retired_launch_authorization_tests {
             managed,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }
     }
 
@@ -8799,6 +8802,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     kind,
                     machine_id,
                     request_id,
+                    // Ignored until the server supports codex_instances_v1.
+                    // It does not echo the capability, so no client sends one.
+                    codex_instance: _,
                 }) => {
                     let spec = NewPaneSpec {
                         provider,
@@ -9383,6 +9389,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     )
                     .await;
                 }
+                // Ignored until the server supports codex_instances_v1.
+                Ok(WebToServer::ChangeCodexInstance { .. }) => {}
                 Ok(command @ WebToServer::UpdateAutopilotPrompts { .. }) => {
                     handle_autopilot_prompts_update(
                         &state,

@@ -5078,6 +5078,7 @@ fn save_pane_configs(
                 // The save tags each pane as this owner's.
                 machine_id: None,
                 hostname: None,
+                codex_instance: None,
             }
         })
         .collect();
@@ -5890,6 +5891,7 @@ fn build_pane_list(
             managed: meta.managed,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         });
     }
 
@@ -5923,6 +5925,7 @@ fn build_pane_list(
                 managed: false,
                 machine_id: None,
                 hostname: None,
+                codex_instance: None,
             });
         }
     }
@@ -6928,6 +6931,7 @@ mod tests {
             managed: true,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         };
         managed.label = Some("Tech Lead".to_string());
         metadata.panes.push(managed);
@@ -7183,6 +7187,7 @@ mod tests {
             managed: false,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }
     }
 
@@ -8914,6 +8919,7 @@ mod tests {
             managed: true,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }];
         let original_pane = metadata.panes[0].clone();
         save_project(dir.path(), &metadata).expect("seed metadata");
@@ -11362,6 +11368,7 @@ mod tests {
             managed: false,
             machine_id: machine.map(|(machine_id, _)| machine_id),
             hostname: machine.map(|(_, host)| host.to_string()),
+            codex_instance: None,
         }
     }
 

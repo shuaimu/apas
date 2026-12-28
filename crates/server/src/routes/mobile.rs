@@ -824,6 +824,7 @@ pub async fn launch_task(
                     .as_ref()
                     .and_then(|instance| instance.hostname.clone()),
             ),
+            codex_instance: None,
         };
         state.sessions.reserve_pane_id(&session_id, pane_id, tag);
         let add = ServerToCli::AddPane {
@@ -978,6 +979,7 @@ mod tests {
             managed: false,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }
     }
     use crate::{

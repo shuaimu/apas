@@ -1,5 +1,6 @@
 pub mod autopilot;
 pub mod autopilot_prompts;
+pub mod codex_instances;
 pub mod github;
 pub mod jobs;
 pub mod messages;
@@ -11,6 +12,7 @@ pub mod workers;
 
 pub use autopilot::*;
 pub use autopilot_prompts::*;
+pub use codex_instances::*;
 pub use github::*;
 pub use jobs::*;
 pub use messages::*;

@@ -204,6 +204,7 @@ impl ProjectMetadata {
                     managed: false,
                     machine_id: None,
                     hostname: None,
+                    codex_instance: None,
                 },
                 PaneConfig {
                     cli_task: None,
@@ -228,6 +229,7 @@ impl ProjectMetadata {
                     managed: false,
                     machine_id: None,
                     hostname: None,
+                    codex_instance: None,
                 },
             ];
         }

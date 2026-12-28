@@ -686,6 +686,25 @@ export type ServerToWeb =
       [k: string]: unknown;
     }
   | {
+      machine_id: string;
+      type: "codex_instances";
+      view: CodexInstancesView;
+      [k: string]: unknown;
+    }
+  | {
+      accepted: boolean;
+      /**
+       * The instance the request was about; for an accepted `Add`, the new
+       * one.
+       */
+      instance_id?: string | null;
+      machine_id: string;
+      reason?: string | null;
+      request_id: string;
+      type: "codex_instance_receipt";
+      [k: string]: unknown;
+    }
+  | {
       type: "heartbeat";
       [k: string]: unknown;
     };
@@ -848,6 +867,11 @@ export type AutopilotRepeat =
  */
 export type OpenStateSetKind = "request" | "administrative";
 /**
+ * Whether an instance has a login. It says that a login is stored on the
+ * machine, not that OpenAI still accepts it.
+ */
+export type CodexSignInState = ("signed_out" | "signed_in") | "unknown";
+/**
  * Messages sent from web client to server
  */
 export type WebToServer =
@@ -993,6 +1017,16 @@ export type WebToServer =
     }
   | {
       backstory?: string | null;
+      /**
+       * The Codex instance the new tab runs on
+       * ([`PaneConfig::codex_instance`]); absent for the machine's Default
+       * login. Accepted only for a Codex terminal tab, on a machine whose
+       * CLI has [`crate::CODEX_INSTANCES_CAPABILITY`], for an instance that
+       * machine reports as signed in. An older server ignores it and would
+       * create a Default tab, so a client sends it only after seeing the
+       * capability echoed.
+       */
+      codex_instance?: string | null;
       goal?: string | null;
       /**
        * When true, the CLI creates an isolated git worktree under
@@ -1487,6 +1521,19 @@ export type WebToServer =
       [k: string]: unknown;
     }
   | {
+      action: CodexInstanceAction;
+      machine_id: string;
+      request_id: string;
+      /**
+       * The session through which the person reaches the machine. Someone
+       * who has only a project share must name one; the machine's owner and
+       * a cluster member need none.
+       */
+      session_id?: string | null;
+      type: "change_codex_instance";
+      [k: string]: unknown;
+    }
+  | {
       type: "heartbeat";
       [k: string]: unknown;
     };
@@ -1571,6 +1618,48 @@ export type AutopilotPromptChange =
   | {
       kind: "set_default";
       name?: string | null;
+      [k: string]: unknown;
+    };
+/**
+ * One change to a machine's Codex instances
+ * (`WebToServer::ChangeCodexInstance.action`). The server decides who may ask
+ * for each; the daemon checks it again against its list.
+ */
+export type CodexInstanceAction =
+  | {
+      name: string;
+      type: "add";
+      [k: string]: unknown;
+    }
+  | {
+      instance_id: string;
+      name: string;
+      type: "rename";
+      [k: string]: unknown;
+    }
+  | {
+      instance_id: string;
+      type: "delete";
+      [k: string]: unknown;
+    }
+  | {
+      instance_id: string;
+      /**
+       * The version of the sign-in notice the person was shown
+       * ([`CODEX_SIGN_IN_NOTICE_VERSION`]).
+       */
+      notice: number;
+      type: "sign_in";
+      [k: string]: unknown;
+    }
+  | {
+      instance_id: string;
+      type: "cancel_sign_in";
+      [k: string]: unknown;
+    }
+  | {
+      instance_id: string;
+      type: "sign_out";
       [k: string]: unknown;
     };
 export type WorkerResultDisposition = "select_work" | "no_work" | "candidate_ready" | "blocked" | "no_change";
@@ -2904,6 +2993,22 @@ export interface PaneConfig {
    * Present only for a terminal started with `apas run`.
    */
   cli_task?: PaneTaskBinding | null;
+  /**
+   * The named Codex instance this tab runs on, an opaque id
+   * ([`crate::is_codex_instance_id`]) that means something only on the
+   * tab's machine. `None` = the machine's Default login, which is every tab
+   * from before instances and every tab of another provider.
+   *
+   * Fixed for the tab's life, because its conversation lives in that
+   * instance's Codex home; only a switch to another provider clears it. A
+   * tab whose instance is signed out or gone does not start, and never
+   * falls back to Default, which would spend the machine owner's login.
+   *
+   * Everyone who may read the project sees the id. The instance's name and
+   * account never travel with a tab: they are in
+   * [`ServerToWeb::CodexInstances`], for people with access to the machine.
+   */
+  codex_instance?: string | null;
   effort?: string | null;
   /**
    * One-line objective the pane is currently working toward, e.g.
@@ -3544,6 +3649,120 @@ export interface ProjectMachinePart {
    * after a server restart until that machine registers again.
    */
   reason?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * One machine's Codex instances as one person may see them
+ * (`ServerToWeb::CodexInstances`). Always complete: it replaces the view the
+ * client had for that machine.
+ */
+export interface CodexInstancesView {
+  /**
+   * False when the person's access to this machine ended. The list is then
+   * empty and the client drops what it had.
+   */
+  accessible: boolean;
+  can_add: boolean;
+  /**
+   * An entry this build cannot parse is dropped, not the view.
+   */
+  instances: CodexInstanceView[];
+  /**
+   * The viewer owns the machine.
+   */
+  is_owner: boolean;
+  /**
+   * The machine's daemon is connected. While it is not, the list is the
+   * last one it reported and every change is refused.
+   */
+  online: boolean;
+  owner_email?: string | null;
+  /**
+   * The daemon has [`CODEX_INSTANCES_CAPABILITY`]. False for an older one,
+   * which offers Default only.
+   */
+  supported: boolean;
+  /**
+   * See [`CodexMachineReport::unavailable_reason`].
+   */
+  unavailable_reason?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * One instance in a [`CodexInstancesView`]. The `can_` flags are what the
+ * server would allow this person now. They decide which controls are shown;
+ * the server decides every request again.
+ */
+export interface CodexInstanceView {
+  account?: CodexAccountLabel | null;
+  can_cancel: boolean;
+  can_delete: boolean;
+  can_rename: boolean;
+  can_sign_in: boolean;
+  can_sign_out: boolean;
+  /**
+   * Why this person's own last sign-in failed.
+   */
+  failure?: string | null;
+  instance_id: string;
+  limits?: UsageLimits | null;
+  name: string;
+  running_tabs: number;
+  /**
+   * RFC 3339 in UTC.
+   */
+  signed_in_at?: string | null;
+  /**
+   * The APAS email of the person who signed in. Absent when signed out, and
+   * when that person is not known.
+   */
+  signed_in_by_email?: string | null;
+  signed_in_by_me: boolean;
+  /**
+   * A sign-in is under way, started by this person or by someone else.
+   */
+  signing_in?: CodexSigningIn | null;
+  state: CodexSignInState;
+  [k: string]: unknown;
+}
+/**
+ * The ChatGPT account of a login, as Codex reports it.
+ */
+export interface CodexAccountLabel {
+  email?: string | null;
+  plan?: string | null;
+  [k: string]: unknown;
+}
+/**
+ * A sign-in under way, as one person may see it.
+ */
+export interface CodexSigningIn {
+  /**
+   * Filled only for the person who started this sign-in, once Codex has
+   * answered.
+   */
+  code?: CodexDeviceCode | null;
+  /**
+   * This person started it.
+   */
+  mine: boolean;
+  [k: string]: unknown;
+}
+/**
+ * OpenAI's page and the one-time code to type there. It is for the person who
+ * started the sign-in alone, and is kept in memory only. `Debug` is written
+ * by hand so that no log line can show it.
+ */
+export interface CodexDeviceCode {
+  /**
+   * RFC 3339 in UTC.
+   */
+  expires_at: string;
+  user_code: string;
+  /**
+   * Starts with [`CODEX_VERIFICATION_URL_PREFIX`]; anything else is refused.
+   */
+  verification_url: string;
   [k: string]: unknown;
 }
 export interface MobileTaskLaunchRequest {

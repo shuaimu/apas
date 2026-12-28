@@ -1791,6 +1791,67 @@
       ]
     },
     {
+      "description": "One machine's named Codex instances, as this person may see them. Sent\nonly to viewers that negotiated\n[`crate::CODEX_INSTANCES_CAPABILITY`] and have access to the machine:\nafter sign-in, after `SessionAttached`, and on every change. When the\naccess ends, one view with `accessible: false` follows. It can carry a\none-time code, names and emails: never log it.",
+      "type": "object",
+      "properties": {
+        "machine_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "type": {
+          "type": "string",
+          "const": "codex_instances"
+        },
+        "view": {
+          "$ref": "#/$defs/CodexInstancesView"
+        }
+      },
+      "required": [
+        "type",
+        "machine_id",
+        "view"
+      ]
+    },
+    {
+      "description": "The answer to one [`WebToServer::ChangeCodexInstance`], sent to the\nrequesting connection only and only once. Accepted means that the\nmachine checked the request and started on it. Otherwise `reason` says\nwhy it was refused, or that the machine did not confirm it. The list a\nviewer shows changes only with [`Self::CodexInstances`].",
+      "type": "object",
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "instance_id": {
+          "description": "The instance the request was about; for an accepted `Add`, the new\none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "codex_instance_receipt"
+        }
+      },
+      "required": [
+        "type",
+        "machine_id",
+        "request_id",
+        "accepted"
+      ]
+    },
+    {
       "description": "Echo of `WebToServer::Heartbeat`. The browser's liveness loop\nuses any inbound frame (including this one) as proof the WS is\nhealthy; a missing echo within `livenessMs` triggers reconnect.",
       "type": "object",
       "properties": {
@@ -2432,6 +2493,242 @@
         "succeeded",
         "failed",
         "timed_out"
+      ]
+    },
+    "CodexAccountLabel": {
+      "description": "The ChatGPT account of a login, as Codex reports it.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "CodexDeviceCode": {
+      "description": "OpenAI's page and the one-time code to type there. It is for the person who\nstarted the sign-in alone, and is kept in memory only. `Debug` is written\nby hand so that no log line can show it.",
+      "type": "object",
+      "properties": {
+        "expires_at": {
+          "description": "RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "user_code": {
+          "type": "string"
+        },
+        "verification_url": {
+          "description": "Starts with [`CODEX_VERIFICATION_URL_PREFIX`]; anything else is refused.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "verification_url",
+        "user_code",
+        "expires_at"
+      ]
+    },
+    "CodexInstanceView": {
+      "description": "One instance in a [`CodexInstancesView`]. The `can_` flags are what the\nserver would allow this person now. They decide which controls are shown;\nthe server decides every request again.",
+      "type": "object",
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodexAccountLabel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "can_cancel": {
+          "type": "boolean"
+        },
+        "can_delete": {
+          "type": "boolean"
+        },
+        "can_rename": {
+          "type": "boolean"
+        },
+        "can_sign_in": {
+          "type": "boolean"
+        },
+        "can_sign_out": {
+          "type": "boolean"
+        },
+        "failure": {
+          "description": "Why this person's own last sign-in failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instance_id": {
+          "type": "string"
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageLimits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "running_tabs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "signed_in_at": {
+          "description": "RFC 3339 in UTC.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signed_in_by_email": {
+          "description": "The APAS email of the person who signed in. Absent when signed out, and\nwhen that person is not known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signed_in_by_me": {
+          "type": "boolean"
+        },
+        "signing_in": {
+          "description": "A sign-in is under way, started by this person or by someone else.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodexSigningIn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/CodexSignInState"
+        }
+      },
+      "required": [
+        "instance_id",
+        "name",
+        "state",
+        "signed_in_by_me",
+        "running_tabs",
+        "can_sign_in",
+        "can_cancel",
+        "can_sign_out",
+        "can_rename",
+        "can_delete"
+      ]
+    },
+    "CodexInstancesView": {
+      "description": "One machine's Codex instances as one person may see them\n(`ServerToWeb::CodexInstances`). Always complete: it replaces the view the\nclient had for that machine.",
+      "type": "object",
+      "properties": {
+        "accessible": {
+          "description": "False when the person's access to this machine ended. The list is then\nempty and the client drops what it had.",
+          "type": "boolean"
+        },
+        "can_add": {
+          "type": "boolean"
+        },
+        "instances": {
+          "description": "An entry this build cannot parse is dropped, not the view.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodexInstanceView"
+          }
+        },
+        "is_owner": {
+          "description": "The viewer owns the machine.",
+          "type": "boolean"
+        },
+        "online": {
+          "description": "The machine's daemon is connected. While it is not, the list is the\nlast one it reported and every change is refused.",
+          "type": "boolean"
+        },
+        "owner_email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported": {
+          "description": "The daemon has [`CODEX_INSTANCES_CAPABILITY`]. False for an older one,\nwhich offers Default only.",
+          "type": "boolean"
+        },
+        "unavailable_reason": {
+          "description": "See [`CodexMachineReport::unavailable_reason`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accessible",
+        "online",
+        "supported",
+        "is_owner",
+        "can_add",
+        "instances"
+      ]
+    },
+    "CodexSignInState": {
+      "description": "Whether an instance has a login. It says that a login is stored on the\nmachine, not that OpenAI still accepts it.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "signed_out",
+            "signed_in"
+          ]
+        },
+        {
+          "description": "A state a newer peer added. Treat it as not usable.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "CodexSigningIn": {
+      "description": "A sign-in under way, as one person may see it.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Filled only for the person who started this sign-in, once Codex has\nanswered.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodexDeviceCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mine": {
+          "description": "This person started it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mine"
       ]
     },
     "DeepseekBackendInfo": {
@@ -4028,6 +4325,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "codex_instance": {
+          "description": "The named Codex instance this tab runs on, an opaque id\n([`crate::is_codex_instance_id`]) that means something only on the\ntab's machine. `None` = the machine's Default login, which is every tab\nfrom before instances and every tab of another provider.\n\nFixed for the tab's life, because its conversation lives in that\ninstance's Codex home; only a switch to another provider clears it. A\ntab whose instance is signed out or gone does not start, and never\nfalls back to Default, which would spend the machine owner's login.\n\nEveryone who may read the project sees the id. The instance's name and\naccount never travel with a tab: they are in\n[`ServerToWeb::CodexInstances`], for people with access to the machine.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "effort": {

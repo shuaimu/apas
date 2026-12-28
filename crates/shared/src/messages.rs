@@ -657,7 +657,9 @@ pub enum ServerToCli {
         /// [`crate::OMP_TAB_AUTOPILOT_CAPABILITY`]: a CLI that does not see it
         /// echoed tells its tabs that the server cannot control autopilot;
         /// and [`crate::PROJECT_AUTOPILOT_PROMPTS_CAPABILITY`]: a CLI that
-        /// does not see it echoed reports no saved prompts.
+        /// does not see it echoed reports no saved prompts;
+        /// and [`crate::CODEX_INSTANCES_CAPABILITY`], on which nothing a CLI
+        /// sends depends.
         /// Empty from an older server, and then left off the wire.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         negotiated_capabilities: Vec<String>,
@@ -1210,6 +1212,29 @@ pub enum DaemonToServer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+
+    /// Every named Codex instance of this machine, sent after each
+    /// registration and after each change, only to a server that echoed
+    /// [`crate::CODEX_INSTANCES_CAPABILITY`]. It replaces the last report. It
+    /// can carry a one-time code, names and emails: never log it.
+    CodexInstances {
+        report: Box<crate::CodexMachineReport>,
+    },
+
+    /// The answer to one [`ServerToDaemon::CodexInstance`], sent once the
+    /// daemon has checked the request and started on it, not when it is done.
+    /// The outcome arrives as a new [`Self::CodexInstances`].
+    CodexInstanceReceipt {
+        request_id: String,
+        accepted: bool,
+        /// Why it was refused, for the person who asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The instance the request was about; for an accepted `Add`, the new
+        /// one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_id: Option<String>,
+    },
 }
 
 /// Messages sent from server to machine daemon
@@ -1231,7 +1256,9 @@ pub enum ServerToDaemon {
         /// viewers. A daemon may rely only on the ones documented as echoed
         /// here; today that is [`PROJECT_INSTANCES_CAPABILITY`], which a
         /// server implementing project instances echoes whenever the daemon
-        /// advertised it. Absent from older servers.
+        /// advertised it, and [`crate::CODEX_INSTANCES_CAPABILITY`], without
+        /// which the daemon reports no Codex instances. Absent from older
+        /// servers.
         ///
         /// A daemon that advertised [`PROJECT_INSTANCES_CAPABILITY`] and does
         /// not find it here has reached a server that keeps one CLI per
@@ -1375,6 +1402,14 @@ pub enum ServerToDaemon {
         api_key: Option<String>,
         #[serde(default)]
         clear_api_key: bool,
+    },
+
+    /// Change this machine's named Codex instances. Sent only to a daemon that
+    /// advertised [`crate::CODEX_INSTANCES_CAPABILITY`], after the server
+    /// decided that the person may ask for it. Answered with one
+    /// [`DaemonToServer::CodexInstanceReceipt`]; the server never resends it.
+    CodexInstance {
+        command: Box<crate::CodexInstanceCommand>,
     },
 
     /// Heartbeat response
@@ -1651,6 +1686,15 @@ pub enum WebToServer {
         /// second tab.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The Codex instance the new tab runs on
+        /// ([`PaneConfig::codex_instance`]); absent for the machine's Default
+        /// login. Accepted only for a Codex terminal tab, on a machine whose
+        /// CLI has [`crate::CODEX_INSTANCES_CAPABILITY`], for an instance that
+        /// machine reports as signed in. An older server ignores it and would
+        /// create a Default tab, so a client sends it only after seeing the
+        /// capability echoed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_instance: Option<String>,
     },
 
     /// Remove a pane. When the pane has an isolated worktree assigned
@@ -2214,6 +2258,22 @@ pub enum WebToServer {
         session_id: Uuid,
         request_id: String,
         change: crate::AutopilotPromptChange,
+    },
+
+    /// Change a machine's named Codex instances. Accepted only from a
+    /// connection that negotiated [`crate::CODEX_INSTANCES_CAPABILITY`]; the
+    /// server decides from the account's access to that machine who may ask
+    /// for which action. Answered to the sender only, with one
+    /// [`ServerToWeb::CodexInstanceReceipt`]. A client never resends it.
+    ChangeCodexInstance {
+        machine_id: Uuid,
+        /// The session through which the person reaches the machine. Someone
+        /// who has only a project share must name one; the machine's owner and
+        /// a cluster member need none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        request_id: String,
+        action: crate::CodexInstanceAction,
     },
 
     /// Liveness probe from the browser. Server echoes
@@ -2932,6 +2992,34 @@ pub enum ServerToWeb {
         /// part. Reported for a project that is not recorded too. Empty when
         /// no machine owns a tab and none runs it.
         machines: Vec<crate::ProjectMachinePart>,
+    },
+
+    /// One machine's named Codex instances, as this person may see them. Sent
+    /// only to viewers that negotiated
+    /// [`crate::CODEX_INSTANCES_CAPABILITY`] and have access to the machine:
+    /// after sign-in, after `SessionAttached`, and on every change. When the
+    /// access ends, one view with `accessible: false` follows. It can carry a
+    /// one-time code, names and emails: never log it.
+    CodexInstances {
+        machine_id: Uuid,
+        view: Box<crate::CodexInstancesView>,
+    },
+
+    /// The answer to one [`WebToServer::ChangeCodexInstance`], sent to the
+    /// requesting connection only and only once. Accepted means that the
+    /// machine checked the request and started on it. Otherwise `reason` says
+    /// why it was refused, or that the machine did not confirm it. The list a
+    /// viewer shows changes only with [`Self::CodexInstances`].
+    CodexInstanceReceipt {
+        machine_id: Uuid,
+        request_id: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The instance the request was about; for an accepted `Add`, the new
+        /// one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance_id: Option<String>,
     },
 
     /// Echo of `WebToServer::Heartbeat`. The browser's liveness loop
@@ -4084,6 +4172,21 @@ pub struct PaneConfig {
     /// and never implies ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    /// The named Codex instance this tab runs on, an opaque id
+    /// ([`crate::is_codex_instance_id`]) that means something only on the
+    /// tab's machine. `None` = the machine's Default login, which is every tab
+    /// from before instances and every tab of another provider.
+    ///
+    /// Fixed for the tab's life, because its conversation lives in that
+    /// instance's Codex home; only a switch to another provider clears it. A
+    /// tab whose instance is signed out or gone does not start, and never
+    /// falls back to Default, which would spend the machine owner's login.
+    ///
+    /// Everyone who may read the project sees the id. The instance's name and
+    /// account never travel with a tab: they are in
+    /// [`ServerToWeb::CodexInstances`], for people with access to the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_instance: Option<String>,
 }
 
 /// Legacy pane_id constants
@@ -4116,6 +4219,7 @@ impl PaneConfig {
             managed: false,
             machine_id: None,
             hostname: None,
+            codex_instance: None,
         }]
     }
 
