@@ -5,6 +5,7 @@
 //!
 //! Users can create and close tabs dynamically from both TUI and web UI.
 
+mod codex_tabs;
 mod pane_tasks;
 
 use anyhow::Result;
@@ -1465,7 +1466,12 @@ fn ensure_private_codex_sqlite_home(path: &Path, uid: u32) -> Result<(), String>
 /// the ordinary shared `CODEX_HOME`; only SQLite moves here.
 fn prepare_codex_sqlite_home() -> Result<PathBuf, String> {
     let uid = unsafe { libc::getuid() };
-    let path = codex_sqlite_home_path(Path::new(CODEX_SQLITE_HOME_ROOT), uid);
+    let root = if cfg!(test) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(CODEX_SQLITE_HOME_ROOT)
+    };
+    let path = codex_sqlite_home_path(&root, uid);
     ensure_private_codex_sqlite_home(&path, uid)?;
     Ok(path)
 }
@@ -1850,12 +1856,18 @@ fn build_pane_env_overrides_from_keys(
 fn build_pane_env_overrides(
     provider: &Provider,
     model: Option<&str>,
+    // Where a Codex tab on an instance runs. `None` is the Default login.
+    codex_instance: Option<&crate::codex_instances::CodexInstancePaths>,
 ) -> Result<Vec<(String, String)>, String> {
     let deepseek_runtime = load_deepseek_backend_runtime_config();
     let mut env = build_pane_env_overrides_from_keys(provider, model, deepseek_runtime.api_key)?;
     if matches!(provider, Provider::Codex) {
-        let sqlite_home = prepare_codex_sqlite_home()?;
-        append_codex_sqlite_home_env(provider, &sqlite_home, &mut env);
+        if let Some(paths) = codex_instance {
+            codex_tabs::append_env(paths, &mut env);
+        } else {
+            let sqlite_home = prepare_codex_sqlite_home()?;
+            append_codex_sqlite_home_env(provider, &sqlite_home, &mut env);
+        }
     }
     Ok(env)
 }
@@ -1947,6 +1959,8 @@ fn spawn_terminal_pane(
     claude_session_id: Uuid,
     provider: &Provider,
     model: Option<&str>,
+    // The Codex instance of a tab that is not on the Default login.
+    codex_instance: Option<&str>,
     binary_path: &str,
     working_dir: &str,
     worktree_path: Option<&str>,
@@ -1965,6 +1979,11 @@ fn spawn_terminal_pane(
             provider_display_name(provider, model)
         )
     })?;
+    // First of all: a tab on an instance starts there or nowhere, and counts
+    // on it from here, through the copying of its executable.
+    let codex = codex_instance
+        .map(|id| codex_tabs::begin(id, session_id, pane_id, terminal_panes))
+        .transpose()?;
     // OMP can keep running from the last verified local install when its
     // configured NFS executable is temporarily unavailable. For other
     // providers, preflight the source before copying it.
@@ -2006,6 +2025,7 @@ fn spawn_terminal_pane(
         claude_session_id,
         provider,
         model,
+        codex,
         &binary_path,
         working_dir,
         worktree_path,
@@ -2014,6 +2034,7 @@ fn spawn_terminal_pane(
         initial_input,
         false,
     )?;
+    let launched = handle.instance_id();
     // Keep registry ownership short: host creation can wait for its handshake.
     let previous = terminal_panes
         .lock()
@@ -2024,6 +2045,9 @@ fn spawn_terminal_pane(
         previous.shutdown();
     }
     crate::launch_status::clear(session_id, pane_id);
+    if let Some(id) = codex_instance {
+        codex_tabs::confirm(id, session_id, pane_id, launched, terminal_panes, server_tx)?;
+    }
     Ok(())
 }
 
@@ -2035,6 +2059,10 @@ fn spawn_terminal_pane_resolved(
     conversation_id: Uuid,
     provider: &Provider,
     model: Option<&str>,
+    codex: Option<(
+        crate::codex_instances::CodexInstancePaths,
+        crate::terminal_pane::CodexInstanceTab,
+    )>,
     binary_path: &str,
     working_dir: &str,
     worktree_path: Option<&str>,
@@ -2044,7 +2072,7 @@ fn spawn_terminal_pane_resolved(
     replace_existing_host: bool,
 ) -> Result<TerminalRuntimeHandle, String> {
     let cwd = worktree_path.unwrap_or(working_dir);
-    let env = build_pane_env_overrides(provider, model)?;
+    let env = build_pane_env_overrides(provider, model, codex.as_ref().map(|(paths, _)| paths))?;
 
     TerminalRuntimeHandle::spawn(
         pane_id,
@@ -2056,6 +2084,7 @@ fn spawn_terminal_pane_resolved(
         &env,
         resume,
         initial_input,
+        codex.map(|(_, tab)| tab),
         server_tx.clone(),
         replace_existing_host,
     )
@@ -2327,6 +2356,25 @@ struct PaneMeta {
     /// `input_channels` and none of the streaming slots above are ever
     /// populated — its I/O lives in the `TerminalPanes` registry instead.
     kind: shared::PaneKind,
+    /// The named Codex instance this Codex terminal tab runs on, mirrored
+    /// from `PaneConfig.codex_instance`. `None` is the Default login. Fixed
+    /// for the tab's life, except that a switch to another provider clears it.
+    codex_instance: Option<String>,
+}
+
+impl PaneMeta {
+    /// Switch the tab to another agent or model. An instance's conversations
+    /// and login are Codex's, so another provider leaves the instance, and a
+    /// switch back is on the Default login.
+    fn switch_agent(&mut self, provider: Option<Provider>, model: Option<String>) {
+        if let Some(provider) = provider {
+            if provider != self.provider {
+                self.codex_instance = None;
+            }
+            self.provider = provider;
+        }
+        self.model = model;
+    }
 }
 
 fn restored_pane_mode_and_pause(
@@ -2359,6 +2407,7 @@ type RestoredTab = (
     bool,                   // managed from .apas (v3.5)
     shared::PaneKind,       // Agent vs pty-hosted Terminal
     Option<Box<shared::PaneTaskBinding>>,
+    Option<String>, // codex_instance from .apas
 );
 
 /// The tabs a runtime restores from `panes`, in pane id order.
@@ -2390,6 +2439,7 @@ fn restored_tabs(panes: &[shared::PaneConfig], legacy_deadloop_paused: bool) -> 
                 pane.managed,
                 pane.kind,
                 pane.cli_task.clone(),
+                codex_tabs::instance_of(pane).map(ToString::to_string),
             )
         })
         .collect();
@@ -2404,7 +2454,8 @@ struct RuntimeStart {
     /// The panes this runtime restores, which are only the ones it owns.
     tabs: Vec<RestoredTab>,
     /// Which of those are terminal panes this runtime can host, for pane-host
-    /// reconciliation. A retired provider's tab is not among them.
+    /// reconciliation. A retired provider's tab is not among them, nor one
+    /// whose Codex instance cannot be used.
     terminal_panes: HashSet<u32>,
 }
 
@@ -2428,13 +2479,16 @@ fn open_runtime(working_dir: &Path, owner: &PaneOwner) -> Result<RuntimeStart> {
     // adopted, so it is left out here: a pane host still running it from
     // before the upgrade (a saved Pi tab) would otherwise keep its agent
     // alive, unseen and unstoppable, until its reboot lease ran out.
-    // Reconciliation ends such a host at project start instead.
+    // Reconciliation ends such a host at project start instead. The same goes
+    // for a tab whose Codex instance is signed out or gone.
+    let project_id = start.metadata.id;
     let terminal_panes = start
         .panes
         .iter()
         .filter(|pane| {
             pane.kind.is_terminal()
                 && !shared::is_retired_launch(pane.provider, pane.model.as_deref())
+                && codex_tabs::may_run(pane, project_id)
         })
         .map(|pane| pane.pane_id)
         .collect();
@@ -2476,6 +2530,8 @@ fn build_agent_switch_respawn_event(
     backstory: Option<String>,
     plan_review_mode: shared::PlanReviewMode,
     managed: bool,
+    // Of the tab after the switch: `None` once its provider changed.
+    codex_instance: Option<String>,
 ) -> TuiEvent {
     TuiEvent::AddTabWithConfig {
         cli_task: None,
@@ -2496,7 +2552,14 @@ fn build_agent_switch_respawn_event(
         plan_review_mode,
         managed,
         try_resume_first: false,
-        kind: shared::PaneKind::Agent,
+        // A tab on a Codex instance is a terminal, and no headless Codex can
+        // use its login.
+        kind: if codex_instance.is_some() {
+            shared::PaneKind::Terminal
+        } else {
+            shared::PaneKind::Agent
+        },
+        codex_instance,
     }
 }
 
@@ -2534,8 +2597,41 @@ fn build_pane_reboot_events(
             // Rebooting a terminal pane must re-open a pty, not fall back
             // to the agent worker.
             kind: meta.kind,
+            codex_instance: meta.codex_instance.clone(),
         },
     )
+}
+
+/// The event that recreates a pane whose worker is missing, so that `input`
+/// is sent once it runs.
+fn build_input_replay_event(
+    pane_id: u32,
+    meta: PaneMeta,
+    claude_session_id: Uuid,
+    input: Option<String>,
+) -> TuiEvent {
+    TuiEvent::AddTabWithConfig {
+        cli_task: None,
+        pane_id,
+        label: meta.label,
+        claude_session_id,
+        mode: meta.mode,
+        provider: meta.provider,
+        prompt: meta.prompt,
+        min_iteration_interval_minutes: meta.min_iteration_interval_minutes,
+        model: meta.model,
+        effort: meta.effort,
+        worktree_path: meta.worktree_path,
+        initial_input: input,
+        role: meta.role,
+        goal: meta.goal,
+        backstory: meta.backstory,
+        plan_review_mode: meta.plan_review_mode,
+        managed: meta.managed,
+        try_resume_first: true,
+        kind: meta.kind,
+        codex_instance: meta.codex_instance,
+    }
 }
 
 struct PendingOmpReboot {
@@ -2750,6 +2846,7 @@ fn finish_omp_reboot(
         conversation_id,
         &Provider::Omp,
         model.as_deref(),
+        None,
         binary.to_str()?,
         working_dir,
         worktree_path.as_deref(),
@@ -3085,6 +3182,7 @@ fn finish_omp_install(
         conversation_id,
         &Provider::Omp,
         model.as_deref(),
+        None,
         &binary.to_string_lossy(),
         working_dir,
         worktree_path.as_deref(),
@@ -3338,6 +3436,9 @@ async fn run_inner(
     // Nothing here regenerates a file that does not parse; the project fails
     // to start instead.
     let owner = instance.owner();
+    // Before anything asks whether a tab's Codex instance may be used: a
+    // sign-out from here on is either seen by that question or announced.
+    let codex_instance_events = codex_tabs::subscribe();
     let RuntimeStart {
         metadata,
         tabs: tabs_to_restore,
@@ -3438,9 +3539,17 @@ async fn run_inner(
         mpsc::Receiver<PaneInput>,
         Arc<Mutex<Option<std::process::Child>>>,
     )> = Vec::new();
-    // (pane_id, provider, model, pane_session_id, worktree_path) for pty-hosted terminal panes.
-    let mut terminal_startups: Vec<(u32, Provider, Option<String>, Uuid, Option<String>)> =
-        Vec::new();
+    // (pane_id, provider, model, pane_session_id, worktree_path, codex_instance)
+    // for pty-hosted terminal panes.
+    #[allow(clippy::type_complexity)]
+    let mut terminal_startups: Vec<(
+        u32,
+        Provider,
+        Option<String>,
+        Uuid,
+        Option<String>,
+        Option<String>,
+    )> = Vec::new();
     {
         let mut pauses = pane_pauses.lock().unwrap();
         let mut metas = pane_metas.lock().unwrap();
@@ -3467,6 +3576,7 @@ async fn run_inner(
             tab_managed,
             tab_kind,
             tab_task,
+            tab_codex_instance,
         ) in &tabs_to_restore
         {
             let child_proc: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
@@ -3496,6 +3606,7 @@ async fn run_inner(
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: *tab_manual_mode,
                     managed: *tab_managed,
+                    codex_instance: tab_codex_instance.clone(),
                 },
             );
             sessions.insert(*pane_id, *pane_session_id);
@@ -3517,6 +3628,21 @@ async fn run_inner(
                 continue;
             }
 
+            if let Some(refusal) = codex_tabs::unsupported_tab(
+                tab_codex_instance.as_deref(),
+                *tab_kind,
+                *provider,
+                tab_task.is_some(),
+            ) {
+                // No APAS saves such a tab. Starting it would use the Default
+                // Codex login.
+                let _ = output_tx.send(PaneOutput {
+                    text: refusal.to_string(),
+                    pane_id: *pane_id,
+                });
+                continue;
+            }
+
             // Terminal panes use pty I/O rather than agent input channels.
             if tab_kind.is_terminal() {
                 terminal_startups.push((
@@ -3525,6 +3651,7 @@ async fn run_inner(
                     tab_model.clone(),
                     *pane_session_id,
                     tab_worktree.clone(),
+                    tab_codex_instance.clone(),
                 ));
                 continue;
             }
@@ -3543,6 +3670,19 @@ async fn run_inner(
         }
     }
 
+    // From before the first terminal below, so that a sign-out during a long
+    // restore ends the tabs that have already started.
+    let project_codex_tabs = codex_tabs::ProjectTabs {
+        session_id,
+        pane_metas: pane_metas.clone(),
+        terminal_panes: terminal_panes.clone(),
+    };
+    tokio::spawn(project_codex_tabs.follow(
+        codex_instance_events,
+        server_tx.clone(),
+        shutdown.clone(),
+    ));
+
     // Restore pty-hosted terminal panes. `resume: true` because these are
     // panes that already existed in `.apas` — the pty itself did not
     // survive the restart, so re-exec the provider and resume its conversation
@@ -3550,7 +3690,8 @@ async fn run_inner(
     // `--continue`).
     // Provider snapshots can copy hundreds of MB on first use. Keep that
     // blocking I/O and the pane-host handshake off the shared Tokio workers.
-    for (pane_id, provider, model, pane_session_id, worktree) in &terminal_startups {
+    for (pane_id, provider, model, pane_session_id, worktree, codex_instance) in &terminal_startups
+    {
         let binary_path = resolve_pane_binary_path(
             *provider,
             model.as_deref(),
@@ -3585,6 +3726,7 @@ async fn run_inner(
                 *pane_session_id,
                 provider,
                 model.as_deref(),
+                codex_instance.as_deref(),
                 &binary_path,
                 &working_dir_str,
                 worktree.as_deref(),
@@ -4055,6 +4197,7 @@ async fn run_inner(
                     Option<shared::TerminalLifecycle>,
                     Option<Uuid>,
                     Option<Box<shared::PaneTaskBinding>>,
+                    Option<String>, // codex_instance
                 )> = {
                     let Ok(metas) = metas_for_turns.lock() else {
                         continue;
@@ -4080,13 +4223,14 @@ async fn run_inner(
                                 runtime.map(TerminalRuntimeHandle::lifecycle),
                                 runtime.map(TerminalRuntimeHandle::instance_id),
                                 m.cli_task.clone(),
+                                m.codex_instance.clone(),
                             ))
                         })
                         .collect()
                 };
                 pi_readers.retain(|id, _| panes.iter().any(|(pane_id, ..)| pane_id == id));
                 codex_paths.retain(|(id, instance), _| {
-                    panes.iter().any(|(pane, provider, _, _, _, _, pty, _)| {
+                    panes.iter().any(|(pane, provider, _, _, _, _, pty, ..)| {
                         pane == id && *provider == Provider::Codex && pty == instance
                     })
                 });
@@ -4103,48 +4247,43 @@ async fn run_inner(
                 });
                 provider_activities.retain(|id, _| panes.iter().any(|(pane_id, ..)| pane_id == id));
                 #[cfg(target_os = "linux")]
-                let mut codex_process_paths = HashMap::new();
-                #[cfg(target_os = "linux")]
-                if let Some(home) = &crate::transcript::CodexHome::default_login() {
-                    let mut daemon_panes = HashMap::new();
-                    for (_, provider, _, worktree, group, ..) in &panes {
-                        let (Provider::Codex, Some(group)) = (provider, group) else {
+                let mut codex_process_paths = {
+                    let running: Vec<codex_tabs::RunningCodexTab> = panes
+                        .iter()
+                        .filter(|(_, provider, ..)| *provider == Provider::Codex)
+                        .filter_map(
+                            |(pane_id, _, _, worktree, group, _, _, _, codex_instance)| {
+                                Some(codex_tabs::RunningCodexTab {
+                                    pane_id: *pane_id,
+                                    process_group_id: (*group)?,
+                                    cwd: terminal_transcript_cwd(
+                                        &project_for_turns,
+                                        worktree.as_deref(),
+                                    ),
+                                    codex_instance: codex_instance.clone(),
+                                })
+                            },
+                        )
+                        .collect();
+                    let located = codex_tabs::locate_rollouts(&running);
+                    for (pane_id, provider, ..) in &panes {
+                        if *provider != Provider::Codex {
                             continue;
-                        };
-                        let cwd = terminal_transcript_cwd(&project_for_turns, worktree.as_deref());
-                        if let Some(path) = crate::transcript::find_codex_rollout_for_process_group(
-                            home, &cwd, *group,
-                        ) {
-                            codex_process_paths.insert(*group, path);
-                        } else {
-                            daemon_panes.insert(*group, cwd);
                         }
-                    }
-                    match crate::transcript::codex_daemon::find_rollouts(home, &daemon_panes) {
-                        Ok(paths) => {
-                            codex_process_paths.extend(paths);
-                            for (pane_id, provider, ..) in &panes {
-                                if *provider == Provider::Codex {
-                                    transcript_discovery_errors.remove(pane_id);
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            for (pane_id, provider, _, _, group, ..) in &panes {
-                                if *provider == Provider::Codex
-                                    && group.is_some_and(|group| daemon_panes.contains_key(&group))
-                                {
-                                    note_transcript_discovery_error(
-                                        &mut transcript_discovery_errors,
-                                        *pane_id,
-                                        "codex",
-                                        &error,
-                                    );
-                                }
+                        match located.failed.get(pane_id) {
+                            Some(error) => note_transcript_discovery_error(
+                                &mut transcript_discovery_errors,
+                                *pane_id,
+                                "codex",
+                                error,
+                            ),
+                            None => {
+                                transcript_discovery_errors.remove(pane_id);
                             }
                         }
                     }
-                }
+                    located.paths
+                };
 
                 let mut recorded_panes: Option<Vec<shared::PaneConfig>> = None;
                 for (
@@ -4156,6 +4295,7 @@ async fn run_inner(
                     lifecycle,
                     instance_id,
                     cli_task,
+                    codex_instance,
                 ) in panes
                 {
                     let connection_generation =
@@ -4270,8 +4410,10 @@ async fn run_inner(
                         Option<Uuid>,
                     ) = match provider {
                         Provider::Codex => {
+                            #[cfg(target_os = "linux")]
+                            let _ = codex_instance;
                             #[cfg(not(target_os = "linux"))]
-                            let Some(home) = crate::transcript::CodexHome::default_login() else {
+                            let Some(home) = codex_tabs::codex_home(codex_instance.as_deref()) else {
                                 continue;
                             };
                             #[cfg(target_os = "linux")]
@@ -5024,6 +5166,7 @@ fn save_pane_configs(
                 manual_mode,
                 managed,
                 kind,
+                codex_instance,
             ) = pane_metas
                 .get(&pane_id)
                 .map(|p| {
@@ -5036,6 +5179,7 @@ fn save_pane_configs(
                         p.manual_mode,
                         p.managed,
                         p.kind,
+                        p.codex_instance.clone(),
                     )
                 })
                 .unwrap_or((
@@ -5047,6 +5191,7 @@ fn save_pane_configs(
                     false,
                     false,
                     shared::PaneKind::Agent,
+                    None,
                 ));
             shared::PaneConfig {
                 cli_task: pane_metas
@@ -5078,7 +5223,7 @@ fn save_pane_configs(
                 // The save tags each pane as this owner's.
                 machine_id: None,
                 hostname: None,
-                codex_instance: None,
+                codex_instance,
             }
         })
         .collect();
@@ -5363,6 +5508,7 @@ fn handle_tui_events(
                     managed: false,
                     try_resume_first: false,
                     kind: shared::PaneKind::Terminal,
+                    codex_instance: None,
                 });
             }
             Ok(TuiEvent::AddTabWithConfig {
@@ -5385,6 +5531,7 @@ fn handle_tui_events(
                 managed,
                 try_resume_first,
                 kind,
+                codex_instance,
             }) => {
                 if mode == shared::PaneMode::Deadloop
                     || pane_metas.lock().ok().is_some_and(|metas| {
@@ -5401,6 +5548,29 @@ fn handle_tui_events(
                     let _ = output_tx.send(PaneOutput {
                         text: retired_refusal_text("New tab", provider),
                         pane_id,
+                    });
+                    continue;
+                }
+                if let Some(refusal) = codex_tabs::unsupported_tab(
+                    codex_instance.as_deref(),
+                    kind,
+                    provider,
+                    cli_task.is_some(),
+                ) {
+                    tracing::warn!(pane_id, refusal, "AddPane refused for a Codex instance");
+                    if let Some(binding) = cli_task.as_deref() {
+                        pane_tasks::fail(&server_tx, session_id, pane_id, binding, refusal);
+                    }
+                    let _ = output_tx.send(PaneOutput {
+                        text: refusal.to_string(),
+                        pane_id,
+                    });
+                    let _ = server_tx.try_send(CliToServer::Output {
+                        session_id,
+                        data: refusal.to_string(),
+                        output_type: shared::OutputType::Error,
+                        pane_type: None,
+                        pane_id: Some(pane_id),
                     });
                     continue;
                 }
@@ -5496,6 +5666,7 @@ fn handle_tui_events(
                             pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                             manual_mode: false,
                             managed,
+                            codex_instance: codex_instance.clone(),
                         },
                     );
                 }
@@ -5553,6 +5724,7 @@ fn handle_tui_events(
                             claude_session_id,
                             &provider,
                             model.as_deref(),
+                            codex_instance.as_deref(),
                             &binary_path,
                             working_dir,
                             worktree_path.as_deref(),
@@ -5891,7 +6063,7 @@ fn build_pane_list(
             managed: meta.managed,
             machine_id: None,
             hostname: None,
-            codex_instance: None,
+            codex_instance: meta.codex_instance.clone(),
         });
     }
 
@@ -5960,6 +6132,9 @@ fn active_usage_providers(pane_metas: &PaneMetas) -> (bool, bool, bool) {
                 has_deepseek = true
             }
             Provider::Claude => has_claude = true,
+            // The report is of the Default login. A tab on an instance spends
+            // another one's limits, which the daemon reports.
+            Provider::Codex if meta.codex_instance.is_some() => {}
             Provider::Codex => has_codex = true,
             Provider::Minimax | Provider::Glm => {}
             Provider::Deepseek => has_deepseek = true,
@@ -7063,6 +7238,7 @@ mod tests {
             pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
             manual_mode: true,
             managed,
+            codex_instance: None,
         }
     }
 
@@ -7236,6 +7412,7 @@ mod tests {
             pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
             manual_mode: false,
             managed,
+            codex_instance: None,
         }
     }
 
@@ -7553,6 +7730,7 @@ mod tests {
             Some("context".to_string()),
             shared::PlanReviewMode::RiskyOnly,
             true,
+            None,
         );
 
         let TuiEvent::AddTabWithConfig {
@@ -7669,6 +7847,7 @@ mod tests {
                 root.path().to_str().unwrap(),
                 &[],
                 false,
+                None,
                 None,
                 server_tx.clone(),
             )
@@ -8221,6 +8400,7 @@ mod tests {
             Uuid::new_v4(),
             &Provider::Codex,
             None,
+            None,
             &missing.to_string_lossy(),
             &root.path().to_string_lossy(),
             None,
@@ -8429,6 +8609,7 @@ mod tests {
                 Uuid::new_v4(),
                 &Provider::Pi,
                 None,
+                None,
                 &fake_pi.to_string_lossy(),
                 &root.path().to_string_lossy(),
                 None,
@@ -8622,6 +8803,7 @@ mod tests {
             &[],
             false,
             None,
+            None,
             server_tx,
         )
         .unwrap();
@@ -8715,12 +8897,14 @@ mod tests {
             managed,
             try_resume_first,
             kind,
+            codex_instance,
         } = add_event
         else {
             panic!("expected AddTabWithConfig event");
         };
 
         assert_eq!(kind, meta.kind);
+        assert_eq!(codex_instance, None);
         assert_eq!(pane_id, 42);
         assert_eq!(label, "Managed Developer");
         assert_eq!(claude_session_id, prior_session);
@@ -9478,6 +9662,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
             metas.insert(
@@ -9506,6 +9691,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
         }
@@ -9546,6 +9732,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
         }
@@ -9586,6 +9773,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
             metas.insert(
@@ -9614,6 +9802,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
         }
@@ -9654,6 +9843,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
         }
@@ -9805,6 +9995,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
         }
@@ -9845,6 +10036,7 @@ mod tests {
                     pending_plan_reviews: Arc::new(Mutex::new(HashMap::new())),
                     manual_mode: false,
                     managed: false,
+                    codex_instance: None,
                 },
             );
         }
@@ -10900,6 +11092,7 @@ mod tests {
                 &[],
                 false,
                 None,
+                None,
                 server_tx.clone(),
             )
             .unwrap();
@@ -11542,6 +11735,7 @@ mod tests {
                     socket_path: paths.socket.clone(),
                     credential_path: paths.credential.clone(),
                     created_at_unix_ms: 0,
+                    codex_instance: None,
                 };
                 crate::pane_host::write_descriptor(&paths.descriptor, &descriptor).unwrap();
                 paths.dir
@@ -12816,7 +13010,8 @@ fn run_pane_session_streaming(
     let mut last_env_err: Option<String> = None;
 
     'spawn_loop: while !shutdown.load(Ordering::SeqCst) {
-        let pane_env = match build_pane_env_overrides(provider, model.as_deref()) {
+        // A headless pane is always on the Default Codex login.
+        let pane_env = match build_pane_env_overrides(provider, model.as_deref(), None) {
             Ok(env) => {
                 last_env_err = None;
                 env
@@ -13674,7 +13869,8 @@ fn run_pane_session(
             first_message = false;
         }
 
-        let pane_env = match build_pane_env_overrides(provider, model.as_deref()) {
+        // A headless pane is always on the Default Codex login.
+        let pane_env = match build_pane_env_overrides(provider, model.as_deref(), None) {
             Ok(env) => {
                 last_env_err = None;
                 env
@@ -14260,6 +14456,10 @@ fn cli_capabilities(
     }
     if instance.capable {
         capabilities.push(shared::PROJECT_INSTANCES_CAPABILITY.to_string());
+        // Tabs on named Codex instances, which belong to one machine: a
+        // runtime that cannot tell its tabs from another machine's must not
+        // be given one.
+        capabilities.push(shared::CODEX_INSTANCES_CAPABILITY.to_string());
     }
     capabilities
 }
@@ -15055,28 +15255,12 @@ async fn run_server_connection(
                                                         // Historical bots were rejected before routing.
                                                         replayed = true;
                                                         let queued = buffered_input.take();
-                                                        let _ = tui_event_tx.send(TuiEvent::AddTabWithConfig {
-                                                            cli_task: None,
-                                                            pane_id: target_pane,
-                                                            label: meta.label,
+                                                        let _ = tui_event_tx.send(build_input_replay_event(
+                                                            target_pane,
+                                                            meta,
                                                             claude_session_id,
-                                                            mode: meta.mode,
-                                                            provider: meta.provider,
-                                                            prompt: meta.prompt,
-                                                            min_iteration_interval_minutes: meta
-                                                                .min_iteration_interval_minutes,
-                                                            model: meta.model,
-                                                            effort: meta.effort,
-                                                            worktree_path: meta.worktree_path,
-                                                            initial_input: queued,
-                                                            role: meta.role,
-                                                            goal: meta.goal,
-                                                            backstory: meta.backstory,
-                                                            plan_review_mode: meta.plan_review_mode,
-                                                            managed: meta.managed,
-                                                            try_resume_first: true,
-                                                            kind: meta.kind,
-                                                        });
+                                                            queued,
+                                                        ));
                                                     } else {
                                                         tracing::warn!(
                                                             pane_id = target_pane,
@@ -15349,6 +15533,7 @@ async fn run_server_connection(
                                                     // explicitly opt into provider resume.
                                                     try_resume_first: false,
                                                     kind: pane_config.kind,
+                                                    codex_instance: pane_config.codex_instance,
                                                 });
                                             }
                                             ServerToCli::RebootPane { session_id: _, pane_id: target } => {
@@ -16033,10 +16218,7 @@ async fn run_server_connection(
                                                         );
                                                         continue;
                                                     };
-                                                    if let Some(p) = provider {
-                                                        meta.provider = p;
-                                                    }
-                                                    meta.model = trimmed.clone();
+                                                    meta.switch_agent(provider, trimmed.clone());
                                                     Some((
                                                         meta.label.clone(),
                                                         meta.mode.clone(),
@@ -16052,6 +16234,7 @@ async fn run_server_connection(
                                                         meta.plan_review_mode,
                                                         meta.managed,
                                                         meta.child_process.clone(),
+                                                        meta.codex_instance.clone(),
                                                     ))
                                                 };
                                                 let Some((
@@ -16069,6 +16252,7 @@ async fn run_server_connection(
                                                     plan_review_mode,
                                                     managed,
                                                     child_process,
+                                                    codex_instance,
                                                 )) = snapshot
                                                 else {
                                                     continue;
@@ -16160,6 +16344,7 @@ async fn run_server_connection(
                                                     backstory,
                                                     plan_review_mode,
                                                     managed,
+                                                    codex_instance,
                                                 ));
 
                                                 // Persist to .apas + broadcast the fresh PaneList.

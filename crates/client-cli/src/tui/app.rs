@@ -73,6 +73,10 @@ pub enum TuiEvent {
         /// Agent (headless worker) vs Terminal (pty-hosted TUI). Terminal
         /// tabs skip the agent spawn entirely — see `handle_tui_events`.
         kind: shared::PaneKind,
+        /// The Codex instance the tab runs on, or `None` for the Default
+        /// login. Every sender decides it: a forgotten one would spend a
+        /// login nobody chose.
+        codex_instance: Option<String>,
     },
     ControlPaneTask {
         pane_id: u32,
