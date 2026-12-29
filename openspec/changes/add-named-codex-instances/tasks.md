@@ -83,7 +83,7 @@ If a part needs a change in another part's file, ask that part's agent for it.
 ## 7. Verification
 
 - [ ] 7.1 The complete gates: Rust workspace, static musl CLI build, protocol, web tests, lint, typecheck and build, native tests unchanged, `openspec validate add-named-codex-instances --strict`
-- [ ] 7.2 `scripts/test_codex_instances.py`: a real server and daemon on loopback, temporary accounts and a stand-in `codex`. Three people: the owner, a member, a project member. Add, sign in, use, sign out, revoke, delete, restart the server and the daemon. Afterwards search the server's data and both logs for the stand-in's code, token, names and emails
+- [x] 7.2 `scripts/test_codex_instances.py`: a real server and daemon on loopback, temporary accounts and a stand-in `codex`. Three people: the owner, a member, a project member. Add, sign in, use, sign out, revoke, delete, restart the server and the daemon. Afterwards search the server's data and both logs for the stand-in's code, token, names and emails
 - [ ] 7.3 With the owner's agreement and one account of their own, on one machine: a real sign-in finished on a phone; a tab that answers; its conversation and limits in APAS while a Default tab works in the same directory; a daemon reboot that keeps the tab; a sign-out that stops it. This checks the assumptions listed in `design.md`. Correct the design where it is wrong
 - [ ] 7.4 On two machines that share a home: an instance on each, one project on both, a tab on each
 
