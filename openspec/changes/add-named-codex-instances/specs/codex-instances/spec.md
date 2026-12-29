@@ -102,7 +102,7 @@ APAS SHALL start Codex's device-code sign-in on the machine and show OpenAI's li
 - **THEN** its code is not shown again, the sign-in is cancelled, and the person can start another
 
 ### Requirement: The server verifies who signed in
-The server SHALL NOT rely on a machine's word about a person. It SHALL show a sign-in under way as a person's own, with its code, only when it passed on that person's request for that instance and the machine did not refuse it. It SHALL ask the machine to cancel any other sign-in. It SHALL name a person as the one who signed in only when a request of theirs completed, or, for a login it learns of in a machine's first report after the server started, when that person has access to the machine. It SHALL write one audit record for each completed sign-in, and none for a login it did not see completed. It SHALL limit the length of every text it accepts from a machine.
+The server SHALL NOT rely on a machine's word about a person. It SHALL show a sign-in under way as a person's own, with its code, only when it passed on that person's request for that instance and the machine did not refuse it. It SHALL ask the machine to cancel any other sign-in. It SHALL name a person as the one who signed in only when a request of theirs completed, or, for a login or a sign-in under way that is in a machine's first list of instances after the server started, when that person has access to the machine. A report that the machine cannot use its instances, and an empty list, SHALL NOT count as that first list. What the server knows about who signed in SHALL NOT be lost because a machine cannot use its instances for a while or leaves an instance out of a list, and SHALL end when the instance is reported signed out or is deleted. It SHALL write one audit record for each completed sign-in, and none for a login it did not see completed. It SHALL limit the length of every text it accepts from a machine.
 
 #### Scenario: A machine reports a sign-in the person did not start
 - **WHEN** a machine reports a sign-in under way, with a code, in the name of a person who did not ask for it
@@ -116,6 +116,19 @@ The server SHALL NOT rely on a machine's word about a person. It SHALL show a si
 #### Scenario: A login from before a server restart
 - **WHEN** the server restarts and a machine reports the login of a person who still has access to it
 - **THEN** the login is shown as theirs, and no new sign-in is recorded
+
+#### Scenario: The machine's storage is not in order for a while
+- **WHEN** a machine reports that it cannot use its instances, and later reports the list with a person's login again
+- **THEN** the login is shown as theirs and they can sign it out
+- **AND** if they lost access meanwhile, it is signed out and the audit record names them
+
+#### Scenario: A machine tries to start over
+- **WHEN** a machine that has reported its instances reports none, or that it cannot use them, or registers again, and then names a person whose sign-in the server did not see
+- **THEN** nobody is named for that login
+
+#### Scenario: A sign-in completes while the restarted server cancels it
+- **WHEN** a sign-in was under way in the machine's first list after the server started, and completes before the machine cancels it
+- **THEN** the login is shown as that person's if they have access to the machine
 
 ### Requirement: The login never reaches the APAS server
 The daemon SHALL NOT send any access token, refresh token or credential file to the server, and SHALL NOT log one. The server SHALL keep a one-time code in memory only, SHALL send it only to the person who started that sign-in, and SHALL NOT log it. APAS SHALL NOT offer a sign-in that sends an API key or token through the server. The server SHALL keep no record of instances on disk except audit records.

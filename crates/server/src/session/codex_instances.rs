@@ -183,13 +183,14 @@ impl SessionManager {
 
     /// Remember what a registered daemon advertised. An older one, on a
     /// machine that was rolled back, does not know the instances that a newer
-    /// one reported, so that report is dropped.
+    /// one reported, so that report is dropped. Who signed in stays known:
+    /// the logins are still there when the machine is updated again, and a
+    /// daemon must not get a second first list by leaving the capability out.
     pub(super) fn set_codex_support(&self, machine_id: Uuid, supported: bool) {
         let mut machine = self.codex_instances.machines.entry(machine_id).or_default();
         machine.supported = supported;
         if !supported {
             machine.report = None;
-            machine.people = CodexPeople::default();
         }
     }
 
@@ -231,21 +232,17 @@ impl SessionManager {
         self.codex_instances
             .machines
             .get(machine_id)
-            .map(|machine| {
-                let previous = machine
-                    .report
-                    .as_ref()
-                    .filter(|(before, _)| *before == account);
-                machine
-                    .people
-                    .to_check(report, previous.map(|(_, report)| &**report))
-            })
+            .map(|machine| machine.people.to_check(account, report))
             .unwrap_or_default()
     }
 
     /// Keep what `machine_id`'s daemon reported on the connection of
     /// `account`, without the people the server does not know to be there.
     /// Returns each sign-in this report completed, once.
+    ///
+    /// A daemon that cannot use its instances, as while its directory is not
+    /// in order, says nothing about the logins there. Its report is shown, and
+    /// changes nothing that is known of them.
     pub(crate) fn store_codex_report(
         &self,
         machine_id: Uuid,
@@ -259,12 +256,19 @@ impl SessionManager {
             .report
             .take()
             .filter(|(before, _)| *before == account);
+        let usable = report.unavailable_reason.is_none();
+        let known = (!usable).then(|| machine.people.clone());
         let completed = machine.people.settle(
             account,
             &mut report,
             previous.as_ref().map(|(_, report)| &**report),
             access,
         );
+        if let Some(known) = known {
+            machine.people = known;
+            machine.report = Some((account, Arc::new(report)));
+            return Vec::new();
+        }
         // A login or sign-in that is gone has ended. If the same person signs
         // in again later, that login is looked at afresh.
         let people = &machine.people;
@@ -284,7 +288,7 @@ impl SessionManager {
         completed
     }
 
-    /// Whose logins `machine_id` said it has in its last report.
+    /// Whose logins `machine_id` said it has in its last list.
     pub(crate) fn codex_logins(&self, machine_id: &Uuid) -> Vec<CodexLogin> {
         self.codex_instances
             .machines
