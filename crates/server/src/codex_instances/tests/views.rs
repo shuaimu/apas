@@ -2,6 +2,7 @@
 
 use super::*;
 use std::io::Write;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use std::sync::{Arc, Mutex};
 
 const FREE: &str = "0000000000b0";
@@ -505,13 +506,18 @@ impl Write for Captured {
 async fn nothing_private_is_logged() {
     let captured = Captured::default();
     let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
+    // As `RUST_LOG=trace` has it, with the server's own cap.
+    let subscriber = tracing_subscriber::registry()
+        .with(crate::without_websocket_contents("trace".into()))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
     // The test's runtime has one thread, so this covers the server's tasks.
-    let _logging = tracing::subscriber::set_default(subscriber);
+    // It also takes what libraries write with `log`, as the server does: the
+    // WebSocket library does.
+    let _logging = subscriber.set_default();
     // While only one subscriber exists, tracing decides whether a log line is
     // ever wanted from the thread that reaches it first. A test on another
     // thread has none, and would turn the line off for this one too.
