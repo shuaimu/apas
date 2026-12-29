@@ -5,11 +5,13 @@
 //! `codex_tui` MCP origin identifies its supplying TUI; never call that server's
 //! tools, and refuse multiple user threads belonging to the same TUI.
 
-use super::read_codex_rollout_meta;
+use super::{read_codex_rollout_meta, CodexHome};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -19,20 +21,90 @@ use uuid::Uuid;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Batch only panes whose own process tree did not expose a rollout. One
-/// daemon inventory serves all of them, instead of repeating it per pane.
+/// The panes of one Codex home whose own process tree did not expose a
+/// rollout: provider process group to working directory.
+pub(crate) type UnlocatedPanes = HashMap<i32, PathBuf>;
+
+/// [`find_rollouts_by_home`] for panes that share one Codex home.
 pub(crate) fn find_rollouts(
-    home: &Path,
-    panes: &HashMap<i32, PathBuf>,
+    codex_home: &CodexHome,
+    panes: &UnlocatedPanes,
 ) -> Result<HashMap<i32, PathBuf>> {
-    if panes.is_empty() {
+    let mut results = find_rollouts_by_home(&HashMap::from([(codex_home.clone(), panes.clone())]));
+    results
+        .remove(codex_home)
+        .unwrap_or_else(|| Ok(HashMap::new()))
+}
+
+/// Ask the daemon of each Codex home for the rollouts of that home's panes.
+/// One daemon inventory serves all of them, instead of repeating it per pane.
+///
+/// Every home is asked at the same time, under one time limit, and answers for
+/// itself. A daemon that hangs or fails costs only its own panes this poll, and
+/// more homes do not make a poll longer.
+pub(crate) fn find_rollouts_by_home(
+    groups: &HashMap<CodexHome, UnlocatedPanes>,
+) -> HashMap<CodexHome, Result<HashMap<i32, PathBuf>>> {
+    let groups: Vec<_> = groups
+        .iter()
+        .filter(|(_, panes)| !panes.is_empty())
+        .collect();
+    if groups.is_empty() {
+        return HashMap::new();
+    }
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let everyone: UnlocatedPanes = groups
+        .iter()
+        .flat_map(|(_, panes)| (*panes).clone())
+        .collect();
+    let ports = match listener_owners(Path::new("/proc"), &everyone) {
+        Ok(ports) if ports.is_empty() => return HashMap::new(),
+        Ok(ports) => ports,
+        Err(error) => {
+            let error = format!("{error:#}");
+            return groups
+                .into_iter()
+                .map(|(home, _)| (home.clone(), Err(anyhow::anyhow!(error.clone()))))
+                .collect();
+        }
+    };
+    let ports = &ports;
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = groups
+            .into_iter()
+            .map(|(home, panes)| {
+                let asking = std::thread::Builder::new()
+                    .name("codex-locator".to_string())
+                    .spawn_scoped(scope, move || ask_daemon(home, panes, ports, deadline));
+                (home, asking)
+            })
+            .collect();
+        asked
+            .into_iter()
+            .map(|(home, asking)| {
+                let answer = match asking {
+                    Ok(asking) => asking
+                        .join()
+                        .unwrap_or_else(|_| bail!("Codex transcript discovery failed")),
+                    Err(error) => Err(error.into()),
+                };
+                (home.clone(), answer)
+            })
+            .collect()
+    })
+}
+
+/// `ports` may name other homes' panes. Only `panes` can be matched.
+fn ask_daemon(
+    codex_home: &CodexHome,
+    panes: &UnlocatedPanes,
+    ports: &HashMap<u16, i32>,
+    deadline: Instant,
+) -> Result<HashMap<i32, PathBuf>> {
+    if !ports.values().any(|group| panes.contains_key(group)) {
         return Ok(HashMap::new());
     }
-    let ports = listener_owners(Path::new("/proc"), panes)?;
-    if ports.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let socket = home.join(".codex/app-server-control/app-server-control.sock");
+    let socket = codex_home.control_socket();
     let metadata = match fs::metadata(&socket) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -41,15 +113,63 @@ pub(crate) fn find_rollouts(
     if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
         bail!("Codex control socket is not owned by this user");
     }
-    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
-    let stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
-    stream.set_write_timeout(Some(DISCOVERY_TIMEOUT))?;
+    let stream = connect_until(&socket, deadline)?;
+    stream.set_read_timeout(Some(time_left(deadline)?))?;
+    stream.set_write_timeout(Some(time_left(deadline)?))?;
     let (mut websocket, _) = client("ws://localhost/", stream)
         .map_err(|_| anyhow::anyhow!("Codex control socket handshake failed"))?;
-    let result = query_rollouts(home, panes, &ports, &mut websocket, deadline);
+    let result = query_rollouts(codex_home, panes, ports, &mut websocket, deadline);
     let _ = websocket.close(None);
     result
+}
+
+fn time_left(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .context("Codex transcript discovery timed out")
+}
+
+/// `UnixStream::connect` with a time limit. A daemon that stopped accepting
+/// fills its backlog, one connection per poll, and from then on an ordinary
+/// `connect` waits for ever, which would end transcripts for every tab.
+fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream> {
+    let name = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero `sockaddr_un` is valid.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if name.len() >= address.sun_path.len() || name.contains(&0) {
+        bail!("Codex control socket path cannot be connected to");
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(name) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: a plain socket(2), whose descriptor is owned from here on.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    // On Linux the send timeout bounds connect(2) too (socket(7)).
+    stream.set_write_timeout(Some(time_left(deadline)?))?;
+    let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `address` is an initialized `sockaddr_un` of `size` bytes, and
+    // the zeroed tail ends the path.
+    let connected = unsafe {
+        libc::connect(
+            stream.as_raw_fd(),
+            std::ptr::from_ref(&address).cast(),
+            size,
+        )
+    };
+    if connected != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("Codex control socket is not accepting connections");
+        }
+        return Err(error.into());
+    }
+    Ok(stream)
 }
 
 /// `/proc/net/tcp` names the socket inode; `/proc/<pid>/fd` proves which
@@ -143,22 +263,15 @@ struct Rpc<'a> {
 }
 
 impl Rpc<'_> {
-    fn remaining(&self) -> Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .context("Codex transcript discovery timed out")
-    }
-
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
-        let remaining = self.remaining()?;
+        let remaining = time_left(self.deadline)?;
         self.socket.get_mut().set_write_timeout(Some(remaining))?;
         self.socket.send(Message::Text(
             json!({"id": self.id, "method": method, "params": params}).to_string(),
         ))?;
         loop {
-            let remaining = self.remaining()?;
+            let remaining = time_left(self.deadline)?;
             self.socket.get_mut().set_read_timeout(Some(remaining))?;
             let message = self.socket.read()?;
             let Message::Text(text) = message else {
@@ -229,8 +342,8 @@ fn initialize_params() -> Value {
 }
 
 fn query_rollouts(
-    home: &Path,
-    panes: &HashMap<i32, PathBuf>,
+    codex_home: &CodexHome,
+    panes: &UnlocatedPanes,
     ports: &HashMap<u16, i32>,
     socket: &mut WebSocket<UnixStream>,
     deadline: Instant,
@@ -243,7 +356,7 @@ fn query_rollouts(
     rpc.call("initialize", initialize_params())?;
     rpc.socket
         .send(Message::Text(json!({"method": "initialized"}).to_string()))?;
-    let sessions_root = home.join(".codex/sessions");
+    let sessions_root = codex_home.sessions();
     let mut found = HashMap::new();
     let mut ambiguous = HashSet::new();
     let mut cursor = Value::Null;
@@ -375,6 +488,52 @@ mod tests {
         discover_recording(home, threads, panes, ports).0
     }
 
+    /// A daemon that has `threads` loaded, until its client leaves. Returns
+    /// every frame it was sent.
+    fn answer(server: UnixStream, threads: &[Value]) -> Vec<Value> {
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut sent = Vec::new();
+        let mut socket = tokio_tungstenite::tungstenite::accept(server).unwrap();
+        while let Ok(Message::Text(text)) = socket.read() {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            sent.push(request.clone());
+            let method = request["method"].as_str().unwrap();
+            if method == "initialized" {
+                continue;
+            }
+            let result = match method {
+                "initialize" => json!({}),
+                "thread/loaded/list" => json!({
+                    "data": threads.iter().map(|thread| &thread["thread"]["id"]).collect::<Vec<_>>(),
+                    "nextCursor": null
+                }),
+                "thread/read" | "mcpServerStatus/list" => {
+                    let thread = threads
+                        .iter()
+                        .find(|thread| thread["thread"]["id"] == request["params"]["threadId"])
+                        .unwrap();
+                    if method == "thread/read" {
+                        json!({"thread": thread["thread"]})
+                    } else {
+                        thread["status"].clone()
+                    }
+                }
+                _ => panic!("transcript discovery must not mutate provider state: {method}"),
+            };
+            socket
+                .send(Message::Text(
+                    json!({
+                        "id": request["id"], "result": result
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+        }
+        sent
+    }
+
     /// Also returns every frame the locator sent, in order.
     fn discover_recording(
         home: &Path,
@@ -383,52 +542,10 @@ mod tests {
         ports: &HashMap<u16, i32>,
     ) -> (HashMap<i32, PathBuf>, Vec<Value>) {
         let (server, client_stream) = UnixStream::pair().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let server = std::thread::spawn(move || {
-            let mut sent = Vec::new();
-            let mut socket = tokio_tungstenite::tungstenite::accept(server).unwrap();
-            while let Ok(Message::Text(text)) = socket.read() {
-                let request: Value = serde_json::from_str(&text).unwrap();
-                sent.push(request.clone());
-                let method = request["method"].as_str().unwrap();
-                if method == "initialized" {
-                    continue;
-                }
-                let result = match method {
-                    "initialize" => json!({}),
-                    "thread/loaded/list" => json!({
-                        "data": threads.iter().map(|thread| &thread["thread"]["id"]).collect::<Vec<_>>(),
-                        "nextCursor": null
-                    }),
-                    "thread/read" | "mcpServerStatus/list" => {
-                        let thread = threads
-                            .iter()
-                            .find(|thread| thread["thread"]["id"] == request["params"]["threadId"])
-                            .unwrap();
-                        if method == "thread/read" {
-                            json!({"thread": thread["thread"]})
-                        } else {
-                            thread["status"].clone()
-                        }
-                    }
-                    _ => panic!("transcript discovery must not mutate provider state: {method}"),
-                };
-                socket
-                    .send(Message::Text(
-                        json!({
-                            "id": request["id"], "result": result
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap();
-            }
-            sent
-        });
+        let server = std::thread::spawn(move || answer(server, &threads));
         let (mut socket, _) = client("ws://localhost/", client_stream).unwrap();
         let result = query_rollouts(
-            home,
+            &CodexHome::at(home.join(".codex")),
             panes,
             ports,
             &mut socket,
@@ -510,7 +627,11 @@ mod tests {
             .split_once('=')
             .map(|(group, cwd)| (group.parse::<i32>().unwrap(), PathBuf::from(cwd)))
             .unwrap();
-        let found = find_rollouts(&home, &HashMap::from([(group, cwd)])).unwrap();
+        let found = find_rollouts(
+            &CodexHome::at(home.join(".codex")),
+            &HashMap::from([(group, cwd)]),
+        )
+        .unwrap();
         println!("found: {found:?}");
         let path = found.get(&group).expect("the tab was not bound");
         let meta = read_codex_rollout_meta(path).unwrap();
@@ -569,6 +690,99 @@ mod tests {
             &HashMap::from([(3000, 100), (3001, 200)]),
         );
         assert!(found.is_empty());
+    }
+
+    /// Where a home's daemon listens.
+    fn listen(home: &Path) -> std::os::unix::net::UnixListener {
+        let socket = CodexHome::at(home.join(".codex")).control_socket();
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::os::unix::net::UnixListener::bind(socket).unwrap()
+    }
+
+    /// Two homes hold a conversation from the same directory, and a third and
+    /// a fourth cannot answer. This process stands in for every terminal.
+    #[test]
+    fn a_home_that_hangs_or_fails_costs_only_its_own_tabs() {
+        let homes: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+        let home = |index: usize| CodexHome::at(homes[index].path().join(".codex"));
+        let tui = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tui.local_addr().unwrap().port();
+        // SAFETY: getpgrp only reads.
+        let group = unsafe { libc::getpgrp() };
+
+        let threads: Vec<Value> = (0..2)
+            .map(|index| thread(homes[index].path(), "/repo", port, false))
+            .collect();
+        let daemons: Vec<_> = (0..2)
+            .map(|index| {
+                let listener = listen(homes[index].path());
+                let threads = vec![threads[index].clone()];
+                std::thread::spawn(move || answer(listener.accept().unwrap().0, &threads))
+            })
+            .collect();
+        // Listens and never answers.
+        let _hanging = listen(homes[2].path());
+        // Not a socket.
+        let refused = home(3).control_socket();
+        fs::create_dir_all(refused.parent().unwrap()).unwrap();
+        fs::write(&refused, "").unwrap();
+        // The fifth has no daemon at all.
+
+        let panes = HashMap::from([(group, PathBuf::from("/repo"))]);
+        let started = Instant::now();
+        let mut found =
+            find_rollouts_by_home(&(0..5).map(|index| (home(index), panes.clone())).collect());
+        let took = started.elapsed();
+
+        for (index, thread) in threads.iter().enumerate() {
+            assert_eq!(
+                found.remove(&home(index)).unwrap().unwrap(),
+                HashMap::from([(
+                    group,
+                    PathBuf::from(thread["thread"]["path"].as_str().unwrap())
+                )]),
+                "each tab gets the conversation of its own home"
+            );
+        }
+        assert!(found.remove(&home(2)).unwrap().is_err(), "hangs");
+        assert!(found.remove(&home(3)).unwrap().is_err(), "not a socket");
+        assert_eq!(found.remove(&home(4)).unwrap().unwrap(), HashMap::new());
+        assert!(took < DISCOVERY_TIMEOUT * 3, "asked together: {took:?}");
+        for daemon in daemons {
+            daemon.join().unwrap();
+        }
+    }
+
+    /// A daemon says where a thread's file is. One outside the home it was
+    /// asked for belongs to another login.
+    #[test]
+    fn a_daemon_cannot_name_another_homes_conversation() {
+        let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let found = discover(
+            home.path(),
+            vec![thread(other.path(), "/repo", 3000, false)],
+            &HashMap::from([(100, PathBuf::from("/repo"))]),
+            &HashMap::from([(3000, 100)]),
+        );
+        assert!(found.is_empty());
+    }
+
+    /// One poll after another leaves a connection behind in the backlog of a
+    /// daemon that stopped accepting. Connecting must still end.
+    #[test]
+    fn a_full_backlog_ends_at_the_deadline() {
+        let home = tempfile::tempdir().unwrap();
+        let _listener = listen(home.path());
+        let socket = CodexHome::at(home.path().join(".codex")).control_socket();
+        let mut waiting = Vec::new();
+        let error = loop {
+            assert!(waiting.len() < 10_000, "the backlog never filled");
+            match connect_until(&socket, Instant::now() + Duration::from_millis(200)) {
+                Ok(stream) => waiting.push(stream),
+                Err(error) => break error,
+            }
+        };
+        assert!(error.to_string().contains("not accepting"), "{error:#}");
     }
 
     #[test]

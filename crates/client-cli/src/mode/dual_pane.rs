@@ -4105,7 +4105,7 @@ async fn run_inner(
                 #[cfg(target_os = "linux")]
                 let mut codex_process_paths = HashMap::new();
                 #[cfg(target_os = "linux")]
-                if let Some(home) = home.as_deref() {
+                if let Some(home) = &crate::transcript::CodexHome::default_login() {
                     let mut daemon_panes = HashMap::new();
                     for (_, provider, _, worktree, group, ..) in &panes {
                         let (Provider::Codex, Some(group)) = (provider, group) else {
@@ -4271,7 +4271,7 @@ async fn run_inner(
                     ) = match provider {
                         Provider::Codex => {
                             #[cfg(not(target_os = "linux"))]
-                            let Some(home) = home.as_deref() else {
+                            let Some(home) = crate::transcript::CodexHome::default_login() else {
                                 continue;
                             };
                             #[cfg(target_os = "linux")]
@@ -4302,7 +4302,7 @@ async fn run_inner(
                                 #[cfg(not(target_os = "linux"))]
                                 {
                                     let Some(path) = crate::transcript::find_codex_rollout(
-                                        home,
+                                        &home,
                                         &transcript_cwd,
                                     ) else {
                                         continue;

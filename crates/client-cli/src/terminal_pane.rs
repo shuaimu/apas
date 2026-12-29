@@ -883,7 +883,7 @@ pub(crate) fn terminal_args_for(
     }
     if resume {
         let verified_codex_session_id = if matches!(provider, Provider::Codex) {
-            dirs::home_dir()
+            crate::transcript::CodexHome::default_login()
                 .filter(|home| crate::transcript::codex_user_session_exists(home, conversation_id))
                 .map(|_| conversation_id)
         } else {
