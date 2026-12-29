@@ -49,6 +49,7 @@ If a part needs a change in another part's file, ask that part's agent for it.
 - [x] 3.7 `usage.rs`: the Codex limits for a given login file with no environment overrides, cached in `<id>/usage.json`. Refresh with the existing timer, only for instances with a running tab, and once after a sign-in. The Default path does not change
 - [x] 3.8 `mode/daemon.rs`: advertise the capability in `ClaimMode::Instances` only; send a report after each registration and on change, at most once a second, only when the server echoed it; handle `ServerToDaemon::CodexInstance` away from the message loop, so that a slow sign-in delays no heartbeat
 - [x] 3.9 Tests with a stand-in `codex` script: a sign-in that succeeds, fails, expires, is cancelled, returns a foreign link, or meets a Codex without the method; sign-out with a tab that ends late; a login that Codex leaves behind and one that cannot be removed; a network home refused; a symlinked or open directory refused; a daemon restart during a sign-in; no code or token in the captured log
+- [x] 3.10 After the review: an accepted sign-out or delete survives the daemon and has limits; one root per machine; a list that cannot be read; a login replaced in its place; a directory opened to others; no instance's login in a daemon started from its tab; an accepted change is reported before it is answered
 
 ## 4. CLI: tabs on an instance
 

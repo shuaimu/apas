@@ -48,7 +48,10 @@ The word "instance" already has a meaning in APAS: a *project instance* is one m
 ```
 <root>/                     0700
   instances.json            0600   the list: id, name, created_at, signed_in_by,
-                                   signed_in_at, account {email, plan}
+                                   signed_in_at, account {email, plan},
+                                   sign_in (a random text per login),
+                                   login_file (inode, size and times of auth.json),
+                                   closing (an accepted sign-out or delete)
   instances.lock            0600   held while the list changes
   <id>/                     0700   12 lowercase hex characters, random
     home/                   0700   CODEX_HOME: config.toml, auth.json, sessions/ ...
@@ -63,6 +66,10 @@ The word "instance" already has a meaning in APAS: a *project instance* is one m
 3. Otherwise instances are unavailable, with the reason: "`<host>` has no private local storage for Codex instances. Create /var/lib/apas/users/`<uid>` on it as the APAS runbook describes."
 
 It is never the shared home and never `/var/tmp`, which the system cleans after 30 days.
+
+**A root that has a list stays the machine's root.** Otherwise a machine that is provisioned later would start an empty list in the first place, and the logins in the second would be out of everybody's sight, on the disk and beyond a sign-out. An empty list gives way to one with instances. If both have some, the first is used, the other is named in the log, and nothing is moved. If the first has a list and is not in order at the moment, instances are unavailable until it is.
+
+**A list that cannot be read is never written.** Instances are then unavailable, and a tab says so instead of claiming that its login is gone: "This tab's Codex instance cannot be used now, because the list of instances on this machine cannot be read. Once it can be read again, reboot this tab's agent."
 
 - **Two machines that share a home share no instance.** Each has its own list and its own logins. This also avoids two machines refreshing one login's tokens. The shared `.apas` holds only an opaque id, on a tab that is tagged with its machine.
 - The root is made canonical before use, because Codex reports canonical paths and the lookup compares them. Every directory is checked like `ensure_private_codex_sqlite_home` does: owned by this user, not a symlink, mode 0700. An id is checked against `^[0-9a-f]{12}$` before it is joined to a path.
@@ -270,19 +277,28 @@ The code lives in memory only. It is never in a file or a log. A daemon that res
 
 Structured messages were chosen over reading the text of `codex login --device-auth`, which is written for people and can change with any release.
 
-**The state is "a login is stored".** The daemon checks every 5 seconds whether `auth.json` exists. It does not open it for this. If the file disappears, the instance is signed out. If one appears that APAS did not create, the person is unknown and the label is read again. A login that OpenAI has expired still reads as signed in; Codex says so in the tab, and signing out and in again fixes it.
+**The state is "a login is stored".** The daemon checks every 5 seconds whether `auth.json` exists. It does not open it for this. If the file disappears, the instance is signed out. If one appears that APAS did not create, the person is unknown and the label is read again.
+
+**A login can be replaced in its place**, by `codex login` or `/logout` and a new login inside a tab. The first person's name must not stay on it: losing access would sign the second person out. The daemon sees that the file is another one from its inode, size and times, without opening it. Codex itself also writes it again, whenever it refreshes the tokens, so the daemon then asks a private Codex whose login it is. The same email is the same login: the person and `sign_in` stay. Another email, or no answer in three attempts, makes the person unknown and gives the login a new `sign_in`. Until there is an answer the person stays. Two logins of one email in different workspaces look the same.
+
+A login that OpenAI has expired still reads as signed in; Codex says so in the tab, and signing out and in again fixes it.
+
+**A directory that somebody opened to others**, such as with `chmod 755` in a tab, is not used: its state is `Unknown` and no tab starts. The report still names the person who signed in, so that the login ends with their access. A sign-out makes the directories private again and removes the login. It runs no Codex there if others could write to them, because Codex does what a configuration in its home says. If a directory is a link, or belongs to somebody else, nothing in it is touched, and only a delete is possible. If only `auth.json` is a link, the link is removed.
 
 **Sign-out**, in this order, so that no running Codex can write the login back:
 
-1. No new tab starts on this instance.
-2. Its running tabs on this machine end, in every project, with the status "This tab's Codex instance is signed out. Sign in to it, then reboot this tab's agent." The daemon waits up to 15 seconds.
+1. No new tab starts on this instance. The daemon notes the request as `closing` in the list, and only then answers "accepted". From then on every process that reads the list refuses the instance.
+2. Its running tabs on this machine end, in every project, with the status "This tab's Codex instance is signed out. Sign in to it, then reboot this tab's agent." The daemon waits up to 15 seconds. Then it ends the pane hosts on the instance that no project has taken over, and waits up to 30 seconds for its own private Codex.
 3. If someone turned the background server on in this home, `codex app-server daemon stop` ends it.
 4. `account/logout` runs in a private app-server.
 5. If `auth.json` still exists, the daemon deletes it without reading it. If that fails, the instance stays signed in and the reason is shown.
+6. A process that this did not see end can still write the login back. While there may be one, no tab and no sign-in starts, and whatever appears is removed: until the tabs that outlived step 2 have ended, and for 10 seconds after a pane host or a private Codex was ended from outside. Then `closing` is cleared.
+
+**It is finished also if the daemon ends on the way.** The next one finds `closing` and starts again from step 1. Every step can be repeated. If the list cannot be written, as on a full disk, the sign-out goes on without the note: an instance whose login cannot be removed because of that would be worse. The list is then written as soon as it can be.
 
 The tabs and their history stay. After a new sign-in, rebooting a tab's agent resumes its conversation, **now with the new person's login**. APAS cannot see whether OpenAI revoked the old tokens, so the confirmation tells the person where to end the session at OpenAI.
 
-**Delete** does the same, then renames `<id>` to `.deleting-<id>`, removes it, and drops it from the list. Leftovers are removed at the next daemon start. Codex's own conversation files go with it; the history in APAS stays. Its tabs stay as stopped tabs that can only be closed: "This tab's Codex instance no longer exists on this machine. Close this tab and open a new one."
+**Delete** does the same, then renames `<id>` to `.deleting-<id>`, removes it, and drops it from the list. Once the directory is gone the instance is deleted, also if the list cannot be written: that is tried again at every check and at the next daemon start. Leftovers are removed at the next daemon start. Codex's own conversation files go with it; the history in APAS stays. Its tabs stay as stopped tabs that can only be closed: "This tab's Codex instance no longer exists on this machine. Close this tab and open a new one."
 
 **How the daemon ends tabs.** Projects run inside the daemon, so this is one in-process module that both sides use:
 
@@ -296,9 +312,11 @@ pub fn is_usable(instance_id: &str) -> bool;                         // known he
 pub fn subscribe() -> tokio::sync::broadcast::Receiver<InstanceEvent>;
 ```
 
-`begin_launch` fails with one of the two texts above. Each project's runtime subscribes, ends the matching terminals, and records the status through `launch_status`, so that it survives a reconnect. At project start, a tab whose instance is not usable is left out of the pane hosts to keep, as a retired tab is, so its old process is not adopted.
+`begin_launch` fails with one of the two texts above, or with the one for a list that cannot be read. Each project's runtime subscribes, ends the matching terminals, and records the status through `launch_status`, so that it survives a reconnect. At project start, a tab whose instance is not usable is left out of the pane hosts to keep, as a retired tab is, so its old process is not adopted.
 
 A tab adopts a pane host only if the host was started on the same instance under the same sign-in (`TabLease::sign_in`). Any other host of the tab is ended, and the conversation is resumed in a new process. Without the second half, a host that survived a daemon crash would become B's tab with A's login, if A signed out and B signed in before the project started. The host's tmux session name holds the instance's id and a digest of the sign-in. It is not a field of `runtime.json`, because the host rewrites that file whenever it is adopted, and a host that runs an older `apas` drops fields it does not know. The name survives. A host on Default has the name it always had.
+
+**A daemon started inside an instance's tab** would have that login as its Default: a tab's environment has `CODEX_HOME` and `CODEX_SQLITE_HOME`, and empty tokens. So `apas` drops them when it starts, whatever its subcommand is, if they lead to an instance's directory. A pane host gets its environment from the project's tmux server, which can be older than the daemon; it is an `apas` too and does the same. A `CODEX_HOME` elsewhere is the owner's choice and stays.
 
 ### 8. What people see
 
@@ -385,8 +403,7 @@ The test for it is wider than `codex_access`, so that nobody is signed out by a 
 - **A leaked login.** Anyone with a tab on the machine can copy one. Decision 4 says what would help.
 - **Rolling a machine back to an older CLI runs its instance tabs on Default.** The older CLI does not know the field, so it starts them on the owner's login. Close those tabs before a rollback.
 - **"Use your own login" is not enforced.** Default stays available to everyone who may run tabs, as today. See question 5.
-- **Tabs opened outside APAS's checks.** `apas --headless`, a debugging run in its own process, reads the list but does not hear a sign-out. Its tabs lose their login only when the tokens stop working.
-- **A pane host that no project has adopted yet**, after a daemon crash, is not ended by a sign-out. It is dropped at the project's next start, or when its lease ends.
+- **Tabs opened outside APAS's checks.** `apas --headless`, a debugging run in its own process, reads the list but does not hear a sign-out. Its pane hosts are ended with the others. A tab without one loses its login only when the tokens stop working.
 - **Codex can change** its app-server messages or the feature name. Both are used in one file. The error text for an unknown method covers the first.
 - **Different settings.** An instance does not have the owner's Codex settings. People may notice another default model.
 

@@ -136,12 +136,20 @@ APAS SHALL read a tab's conversation from its own instance's Codex home, and SHA
 - **THEN** its tabs are shown as limited and Default tabs are not
 
 ### Requirement: Signing out ends the instance's use on the machine
-Signing out SHALL stop new tabs on the instance, end its running tabs in every project on that machine, ask Codex to log out, and make sure the stored login is gone, in that order. The tabs and their history SHALL remain. The confirmation SHALL name the number of running tabs. If the stored login cannot be removed, APAS SHALL say so and SHALL NOT show the instance as signed out.
+Signing out SHALL stop new tabs on the instance, end its running tabs in every project on that machine, ask Codex to log out, and make sure the stored login is gone, in that order. The tabs and their history SHALL remain. The confirmation SHALL name the number of running tabs. If the stored login cannot be removed, APAS SHALL say so and SHALL NOT show the instance as signed out. Once a sign-out is accepted it SHALL be finished also if the machine's daemon ends before it is done, and no tab SHALL start on the instance meanwhile. The same SHALL hold for a delete.
 
 #### Scenario: Tabs are running
 - **WHEN** a permitted person confirms signing out an instance with two running tabs
 - **THEN** both stop with a status that says the instance is signed out
 - **AND** the stored login is gone from the machine
+
+#### Scenario: The daemon ends during a sign-out
+- **WHEN** the daemon is replaced or fails after a sign-out was accepted and before the login is gone
+- **THEN** the next daemon starts no tab on the instance and removes the login
+
+#### Scenario: The directory was opened to others
+- **WHEN** somebody made an instance's directory readable to others
+- **THEN** no tab starts on it, and its person and a sign-out still work as before
 
 ### Requirement: Deleting an instance removes its login and directory
 Deleting SHALL do what signing out does and then remove the instance's directory. Its tabs SHALL remain as stopped tabs with readable history that can be closed but not started. The interface SHALL NOT claim that the history kept by APAS is deleted.
