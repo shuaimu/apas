@@ -194,25 +194,12 @@ fn home(options: &Options, config: &Config) -> Result<PathBuf> {
         "Use a private, owner-only Apps directory on local disk (--home DIR)"
     );
     let dir = dir.canonicalize()?;
-    #[cfg(target_os = "linux")]
-    {
-        // Avoid executing node_modules or keeping SQLite and private keys
-        // in the shared home directory on a cluster.
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: path lives through the call, and only a successful statfs
-        // initializes the structure read below.
-        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let kind = unsafe { stat.assume_init() }.f_type as u32;
-        // NFS, CIFS, SMB2 and SMB.
-        ensure!(
-            !matches!(kind, 0x6969 | 0xff534d42 | 0xfe534d42 | 0x517b),
-            "Apps requires local storage. Set APAS_APPS_HOME to a private directory on local disk"
-        );
-    }
+    // Avoid executing node_modules or keeping SQLite and private keys
+    // in the shared home directory on a cluster.
+    ensure!(
+        host_storage::on_local_disk(&dir)?,
+        "Apps requires local storage. Set APAS_APPS_HOME to a private directory on local disk"
+    );
     Ok(dir)
 }
 

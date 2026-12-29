@@ -421,6 +421,10 @@ fn exec_into_newer_binary(version: &str, running: &[ResumeProject]) -> std::io::
         exe = %exe.display(),
         "daemon upgrading itself: re-exec into newer binary"
     );
+    // A sign-in to a Codex instance runs a private Codex. The replacement does
+    // not know it, and it would go on holding a login. It is ended last, and
+    // may start again should the `exec` fail.
+    let _ended = crate::codex_instances::end_processes();
     std::process::Command::new(exe).args(args).exec()
 }
 
@@ -793,6 +797,9 @@ struct DaemonState {
     stop_wait: Duration,
     git_remotes: GitRemotes,
     launcher: ProjectLauncher,
+    /// This machine's named Codex logins, where the server can tell this
+    /// machine from others ([`daemon_capabilities`]).
+    codex_instances: Option<crate::codex_instances::Service>,
 }
 
 fn should_forget_project(
@@ -817,6 +824,7 @@ impl DaemonState {
             stop_wait: PROJECT_STOP_WAIT,
             git_remotes: GitRemotes::new(),
             launcher: project_runtime_launcher(),
+            codex_instances: None,
         }
     }
 
@@ -2201,9 +2209,10 @@ fn expand_tilde(p: &str) -> PathBuf {
 
 /// What this daemon tells the server it can do.
 ///
-/// `project_instances_v1` only in [`ClaimMode::Instances`]: a daemon whose
-/// machine id is configured shares that id with every host on its home, so
-/// the server could not tell its instances apart.
+/// `project_instances_v1` and `codex_instances_v1` only in
+/// [`ClaimMode::Instances`]: a daemon whose machine id is configured shares
+/// that id with every host on its home, so the server could not tell its
+/// instances, or its Codex logins, from theirs.
 fn daemon_capabilities(claim_mode: ClaimMode) -> Vec<String> {
     let mut capabilities = vec![
         shared::PROJECT_POLICY_CAPABILITY.to_string(),
@@ -2215,6 +2224,7 @@ fn daemon_capabilities(claim_mode: ClaimMode) -> Vec<String> {
     ];
     if claim_mode == ClaimMode::Instances {
         capabilities.push(shared::PROJECT_INSTANCES_CAPABILITY.to_string());
+        capabilities.push(shared::CODEX_INSTANCES_CAPABILITY.to_string());
     }
     capabilities
 }
@@ -2335,6 +2345,12 @@ pub async fn run(
     // the failure this whole change exists to remove.
     state.retire_process_per_project_leftovers();
 
+    // Before any project starts, so that none launches a tab on a Codex
+    // instance while an earlier daemon's leftovers are still removed.
+    if claim_mode == ClaimMode::Instances {
+        state.codex_instances = Some(crate::codex_instances::start());
+    }
+
     // Projects ask to be replaced here; only this loop holds the table that
     // can do it.
     let (restart_tx, mut restart_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -2415,6 +2431,11 @@ pub async fn run(
         }
     }
 
+    // A sign-in to a Codex instance ends with the daemon, and its Codex with it.
+    if let Some(instances) = &state.codex_instances {
+        instances.stop().await;
+    }
+
     // Projects run inside this process now, so a shutdown has to stop them
     // rather than leave them: they used to be self-sufficient processes with
     // their own reconnection loops, and a daemon exiting simply did not
@@ -2439,6 +2460,31 @@ pub async fn run(
     Ok(())
 }
 
+/// How long a registration goes on waiting after a message that this daemon
+/// cannot read, which may have been the answer to it.
+const UNREADABLE_ANSWER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// A message from the server, or `None` for one that this daemon cannot read,
+/// such as a newer server's. It costs that message and not the connection.
+///
+/// Only the position of the error is logged. The parser's own text quotes
+/// values, and a value can be a name, an email or a key.
+fn read_message(text: &str) -> Option<ServerToDaemon> {
+    match serde_json::from_str(text) {
+        Ok(message) => Some(message),
+        Err(error) => {
+            tracing::warn!(
+                line = error.line(),
+                column = error.column(),
+                category = ?error.classify(),
+                length = text.len(),
+                "skipped a message from the server that this daemon cannot read"
+            );
+            None
+        }
+    }
+}
+
 async fn run_connection(
     server_url: &str,
     token: &str,
@@ -2461,26 +2507,43 @@ async fn run_connection(
         .send(Message::Text(serde_json::to_string(&register)?.into()))
         .await?;
 
+    let mut codex_instances = state
+        .codex_instances
+        .clone()
+        .map(crate::codex_instances::Link::new);
+
     // Registration response
+    let mut give_up_at = None;
     let job_owner = loop {
-        match ws_receiver.next().await {
-            Some(Ok(Message::Text(text))) => {
-                let msg: ServerToDaemon = serde_json::from_str(&text)?;
-                match msg {
-                    ServerToDaemon::Registered {
-                        cluster_owner_user_id,
-                        negotiated_capabilities,
-                        ..
-                    } => {
-                        state.note_registration(&negotiated_capabilities);
-                        break cluster_owner_user_id;
+        let incoming = match give_up_at {
+            None => ws_receiver.next().await,
+            Some(at) => tokio::time::timeout_at(at, ws_receiver.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("The server's registration answer is not readable"))?,
+        };
+        match incoming {
+            Some(Ok(Message::Text(text))) => match read_message(&text) {
+                Some(ServerToDaemon::Registered {
+                    cluster_owner_user_id,
+                    negotiated_capabilities,
+                    ..
+                }) => {
+                    state.note_registration(&negotiated_capabilities);
+                    if let Some(link) = &mut codex_instances {
+                        link.registered(&negotiated_capabilities);
                     }
-                    ServerToDaemon::RegistrationFailed { reason } => {
-                        return Err(anyhow::anyhow!("Registration failed: {}", reason));
-                    }
-                    _ => {}
+                    break cluster_owner_user_id;
                 }
-            }
+                Some(ServerToDaemon::RegistrationFailed { reason }) => {
+                    return Err(anyhow::anyhow!("Registration failed: {}", reason));
+                }
+                Some(_) => {}
+                None => {
+                    give_up_at.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + UNREADABLE_ANSWER_WAIT
+                    });
+                }
+            },
             Some(Ok(Message::Ping(data))) => {
                 ws_sender.send(Message::Pong(data)).await?;
             }
@@ -2493,6 +2556,13 @@ async fn run_connection(
             _ => {}
         }
     };
+    // First of all: until it has this, the server refuses every change to the
+    // machine's Codex instances, and asking for limits below can take a minute.
+    if let Some(report) = codex_instances.as_mut().and_then(|link| link.report()) {
+        ws_sender
+            .send(Message::Text(serde_json::to_string(&report)?.into()))
+            .await?;
+    }
     let mut jobs = job_owner.and_then(|owner| {
         match crate::jobs::DaemonJobs::start(state.machine_info.machine_id, owner) {
             Ok(jobs) => Some(jobs),
@@ -2533,6 +2603,14 @@ async fn run_connection(
                 }
             } => {
                 let message = DaemonToServer::AutonomousJob { report };
+                ws_sender.send(Message::Text(serde_json::to_string(&message)?.into())).await?;
+            }
+            message = async {
+                match codex_instances.as_mut() {
+                    Some(link) => link.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 ws_sender.send(Message::Text(serde_json::to_string(&message)?.into())).await?;
             }
             Some(project_id) = restart_rx.recv() => {
@@ -2591,6 +2669,9 @@ async fn run_connection(
             }
             _ = usage_refresh.tick() => {
                 refresh_usage_limits_cache().await;
+                if let Some(instances) = &state.codex_instances {
+                    instances.refresh_limits();
+                }
             }
             _ = heartbeat.tick() => {
                 // Keep our record and our instances' claims fresh. Once per
@@ -2624,7 +2705,9 @@ async fn run_connection(
             incoming = ws_receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let msg: ServerToDaemon = serde_json::from_str(&text)?;
+                        let Some(msg) = read_message(&text) else {
+                            continue;
+                        };
                         match msg {
                             ServerToDaemon::Registered {
                                 negotiated_capabilities,
@@ -2633,6 +2716,9 @@ async fn run_connection(
                                 // Answered again on this connection: the
                                 // server's latest word on what it runs.
                                 state.note_registration(&negotiated_capabilities);
+                                if let Some(link) = &mut codex_instances {
+                                    link.registered(&negotiated_capabilities);
+                                }
                             }
                             ServerToDaemon::RegistrationFailed { reason } => {
                                 return Err(anyhow::anyhow!("Daemon auth dropped: {}", reason));
@@ -2918,10 +3004,13 @@ async fn run_connection(
                                     }
                                 }
                             }
-                            // Ignored until this daemon supports
-                            // codex_instances_v1. It does not advertise the
-                            // capability, so no server sends one.
-                            ServerToDaemon::CodexInstance { .. } => {}
+                            ServerToDaemon::CodexInstance { command } => {
+                                // Handed on, so that a slow sign-in delays
+                                // nothing here. The answer comes from the link.
+                                if let Some(link) = &codex_instances {
+                                    link.command(*command);
+                                }
+                            }
                             ServerToDaemon::Heartbeat => {
                                 let pong = DaemonToServer::Heartbeat {
                                     projects: state.snapshot_projects(),
@@ -2947,6 +3036,10 @@ async fn run_connection(
 }
 
 async fn refresh_usage_limits_cache() {
+    // It asks the providers with this user's own logins, which no test may.
+    if cfg!(test) {
+        return;
+    }
     match crate::usage::refresh_claude_usage_limits().await {
         Ok(_) => tracing::debug!("Refreshed Claude usage limits cache"),
         Err(err) => tracing::debug!("Failed to refresh Claude usage limits cache: {}", err),
@@ -4523,6 +4616,331 @@ mod instance_tests {
         }
     }
 
+    /// The server's side of one connection to `run_connection`.
+    struct ServerSide(
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        Vec<DaemonToServer>,
+    );
+
+    impl ServerSide {
+        async fn send(&mut self, text: String) {
+            self.0.send(Message::Text(text.into())).await.unwrap();
+        }
+
+        async fn say(&mut self, message: &ServerToDaemon) {
+            self.send(serde_json::to_string(message).unwrap()).await;
+        }
+
+        async fn registered(&mut self, capabilities: &[&str]) {
+            self.say(&ServerToDaemon::Registered {
+                machine_id: Uuid::new_v4(),
+                // No job host: it needs a configured one.
+                cluster_owner_user_id: None,
+                negotiated_capabilities: capabilities.iter().map(|name| name.to_string()).collect(),
+            })
+            .await;
+        }
+
+        async fn change_codex(&mut self, request_id: &str, action: shared::CodexInstanceAction) {
+            self.say(&ServerToDaemon::CodexInstance {
+                command: Box::new(shared::CodexInstanceCommand {
+                    request_id: request_id.into(),
+                    requested_by: Some(Uuid::new_v4()),
+                    action,
+                }),
+            })
+            .await;
+        }
+
+        /// The next message that `wanted` finds something in. The others are
+        /// kept.
+        async fn next<T>(&mut self, wanted: impl Fn(&DaemonToServer) -> Option<T>) -> T {
+            let next = async {
+                loop {
+                    let frame = self.0.next().await.expect("the connection stays").unwrap();
+                    let Message::Text(text) = frame else { continue };
+                    let message: DaemonToServer = serde_json::from_str(&text).unwrap();
+                    let found = wanted(&message);
+                    self.1.push(message);
+                    if let Some(found) = found {
+                        return found;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), next)
+                .await
+                .expect("the daemon answers")
+        }
+
+        /// The names in the next report of Codex instances.
+        async fn codex_report(&mut self) -> Vec<String> {
+            self.next(|message| match message {
+                DaemonToServer::CodexInstances { report } => {
+                    let instances = report.instances.iter();
+                    Some(instances.map(|instance| instance.name.clone()).collect())
+                }
+                _ => None,
+            })
+            .await
+        }
+
+        async fn receipt(&mut self, wanted: &str) -> Option<String> {
+            self.next(|message| match message {
+                DaemonToServer::CodexInstanceReceipt {
+                    request_id,
+                    accepted: true,
+                    instance_id,
+                    ..
+                } if request_id == wanted => Some(instance_id.clone()),
+                _ => None,
+            })
+            .await
+        }
+
+        /// The message loop itself answers, whatever else is under way.
+        async fn loop_answers(&mut self) {
+            let asked = Uuid::new_v4();
+            self.say(&ServerToDaemon::StopProjectCli {
+                project_id: "proj".into(),
+                request_id: Some(asked),
+            })
+            .await;
+            self.next(|message| match message {
+                DaemonToServer::ProjectRuntimeStopped { request_id, .. } => {
+                    (*request_id == asked).then_some(())
+                }
+                _ => None,
+            })
+            .await;
+        }
+    }
+
+    /// Run one connection of `h`'s daemon against `server`. How it ended, or
+    /// `None` when `server` was done first.
+    async fn connection<F>(
+        h: &mut Harness,
+        server: impl FnOnce(ServerSide) -> F,
+    ) -> Option<Result<()>>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = tokio_tungstenite::accept_async(stream).await.unwrap();
+            server(ServerSide(stream, Vec::new())).await;
+        };
+        tokio::select! {
+            ended = run_connection(
+                &url,
+                "token",
+                &mut h.state,
+                Arc::new(AtomicBool::new(false)),
+                &h.restart_tx,
+                &mut h.restart_rx,
+            ) => Some(ended),
+            () = server => None,
+        }
+    }
+
+    /// A message that this daemon cannot read, whose parse error quotes the
+    /// name in it.
+    fn unreadable() -> String {
+        let text = serde_json::json!({"type": "Team login"}).to_string();
+        let error = serde_json::from_str::<ServerToDaemon>(&text).unwrap_err();
+        assert!(error.to_string().contains("Team login"));
+        text
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_read_costs_neither_the_connection_nor_a_name() {
+        let log = crate::codex_instances::testing::CapturedLog::start();
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        let ended = connection(&mut h, |mut server| async move {
+            server.send(unreadable()).await;
+            server.registered(&[]).await;
+            server.loop_answers().await;
+            for text in [unreadable(), "{\"Team login".into(), String::new()] {
+                server.send(text).await;
+            }
+            server.loop_answers().await;
+        })
+        .await;
+        assert!(ended.is_none(), "{ended:?}");
+        let log = log.text();
+        assert_eq!(log.matches("skipped a message").count(), 4, "{log}");
+        assert!(log.contains("line=1 column="), "{log}");
+        assert!(!log.contains("Team login"), "{log}");
+    }
+
+    /// The message may have been the answer, so the daemon does not wait for
+    /// one for ever.
+    #[tokio::test]
+    async fn a_registration_answer_that_cannot_be_read_is_not_waited_for_without_end() {
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        let ended = connection(&mut h, |mut server| async move {
+            server.send(unreadable()).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+        let error = ended.expect("the daemon gives up").unwrap_err().to_string();
+        assert!(error.contains("not readable"), "{error}");
+    }
+
+    /// A sign-in that Codex takes long over is under way while the loop goes on
+    /// answering, and its receipt and reports come over the same connection.
+    #[tokio::test]
+    async fn codex_instances_are_reported_and_changed_beside_the_message_loop() {
+        let codex = crate::codex_instances::testing::StandIn::new("silent");
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        let service = codex.service();
+        h.state.codex_instances = Some(service.clone());
+        let ended = connection(&mut h, |mut server| async move {
+            let advertised = server
+                .next(|message| match message {
+                    DaemonToServer::Register { capabilities, .. } => Some(capabilities.clone()),
+                    _ => None,
+                })
+                .await;
+            assert!(advertised.contains(&shared::CODEX_INSTANCES_CAPABILITY.to_string()));
+            server
+                .registered(&[
+                    shared::PROJECT_INSTANCES_CAPABILITY,
+                    shared::CODEX_INSTANCES_CAPABILITY,
+                ])
+                .await;
+            assert!(server.codex_report().await.is_empty());
+            let add = shared::CodexInstanceAction::Add {
+                name: "Team login".into(),
+            };
+            server.change_codex("add", add).await;
+            let id = server.receipt("add").await.unwrap();
+            assert_eq!(server.codex_report().await, ["Team login"]);
+
+            let sign_in = shared::CodexInstanceAction::SignIn {
+                instance_id: id.clone(),
+                notice: 1,
+            };
+            server.change_codex("sign-in", sign_in).await;
+            server.receipt("sign-in").await;
+            server.loop_answers().await;
+            let cancel = shared::CodexInstanceAction::CancelSignIn { instance_id: id };
+            server.change_codex("cancel", cancel).await;
+            server.receipt("cancel").await;
+        })
+        .await;
+        assert!(ended.is_none(), "{ended:?}");
+
+        // The next connection starts with everything again.
+        let ended = connection(&mut h, |mut server| async move {
+            server
+                .registered(&[shared::CODEX_INSTANCES_CAPABILITY])
+                .await;
+            assert_eq!(server.codex_report().await, ["Team login"]);
+        })
+        .await;
+        assert!(ended.is_none(), "{ended:?}");
+        service.stop().await;
+        codex.assert_nothing_runs().await;
+    }
+
+    /// Until it has a report, the server refuses every change on the machine,
+    /// so one that has no instance yet has to say so to get its first.
+    #[tokio::test]
+    async fn a_daemon_without_codex_instances_says_so_after_every_registration() {
+        let codex = crate::codex_instances::testing::StandIn::new("ok");
+        let capabilities = [shared::CODEX_INSTANCES_CAPABILITY];
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        // The second connection is a reconnect, or a server that was
+        // restarted. Before the third the daemon was restarted too.
+        for connected in 1..=3 {
+            if connected != 2 {
+                h.state.codex_instances = Some(codex.service());
+            }
+            let ended = connection(&mut h, |mut server| async move {
+                server.registered(&capabilities).await;
+                assert!(server.codex_report().await.is_empty());
+                // Nothing that takes time, such as asking for limits, comes
+                // between.
+                assert!(matches!(
+                    &server.1[..],
+                    [
+                        DaemonToServer::Register { .. },
+                        DaemonToServer::CodexInstances { .. }
+                    ]
+                ));
+                // The server answers a registration again on this connection.
+                server.registered(&capabilities).await;
+                assert!(server.codex_report().await.is_empty());
+                server.loop_answers().await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                server.loop_answers().await;
+                let reports = server
+                    .1
+                    .iter()
+                    .filter(|message| matches!(message, DaemonToServer::CodexInstances { .. }));
+                assert_eq!(reports.count(), 2, "one for each registration");
+                if connected < 3 {
+                    return;
+                }
+                let add = shared::CodexInstanceAction::Add {
+                    name: "First".into(),
+                };
+                server.change_codex("add", add).await;
+                let instance_id = server.receipt("add").await.unwrap();
+                assert_eq!(server.codex_report().await, ["First"]);
+                // The server may ask for a sign-out more than once.
+                for asked in [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()] {
+                    let sign_out = shared::CodexInstanceAction::SignOut {
+                        instance_id: instance_id.clone(),
+                    };
+                    server.change_codex(&asked, sign_out).await;
+                    let answer = server.next(|message| match message {
+                        DaemonToServer::CodexInstanceReceipt {
+                            request_id,
+                            accepted,
+                            reason,
+                            ..
+                        } if *request_id == asked => Some((*accepted, reason.clone())),
+                        _ => None,
+                    });
+                    let refusal = "This Codex login is already signed out.".to_string();
+                    assert_eq!(answer.await, (false, Some(refusal)));
+                }
+            })
+            .await;
+            assert!(ended.is_none(), "{ended:?}");
+        }
+        assert!(codex.calls().is_empty(), "Codex was never needed");
+    }
+
+    /// A server that does not echo the capability could not read a report.
+    #[tokio::test]
+    async fn an_older_server_is_sent_nothing_about_codex_instances() {
+        let codex = crate::codex_instances::testing::StandIn::new("ok");
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        h.state.codex_instances = Some(codex.service());
+        let ended = connection(&mut h, |mut server| async move {
+            server
+                .registered(&[shared::PROJECT_INSTANCES_CAPABILITY])
+                .await;
+            let add = shared::CodexInstanceAction::Add {
+                name: "Team login".into(),
+            };
+            server.change_codex("add", add).await;
+            server.loop_answers().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            server.loop_answers().await;
+            assert!(!server.1.iter().any(|message| matches!(
+                message,
+                DaemonToServer::CodexInstances { .. } | DaemonToServer::CodexInstanceReceipt { .. }
+            )));
+        })
+        .await;
+        assert!(ended.is_none(), "{ended:?}");
+    }
+
     /// A host whose machine id is configured shares it with every host on its
     /// home: it runs projects alone, says so to the server, and refuses to
     /// start beside a capable instance elsewhere.
@@ -4537,9 +4955,13 @@ mod instance_tests {
             .contains(&shared::PROJECT_INSTANCES_CAPABILITY.to_string()));
         let capable = daemon_capabilities(ClaimMode::for_configured_machine_id(None));
         assert!(capable.contains(&shared::PROJECT_INSTANCES_CAPABILITY.to_string()));
+        // Its named Codex logins would be mixed up with those of the others.
+        assert!(!daemon_capabilities(ClaimMode::Exclusive)
+            .contains(&shared::CODEX_INSTANCES_CAPABILITY.to_string()));
+        assert!(capable.contains(&shared::CODEX_INSTANCES_CAPABILITY.to_string()));
         assert_eq!(
             capable.len(),
-            daemon_capabilities(ClaimMode::Exclusive).len() + 1,
+            daemon_capabilities(ClaimMode::Exclusive).len() + 2,
             "nothing else differs"
         );
 
