@@ -3804,12 +3804,17 @@ ends the instance's tabs in every project, runs Codex's own logout and removes
 say when OpenAI failed to revoke the tokens, so people should also end the
 session in ChatGPT's security settings.
 
-- **A sign-out through APAS is final.** A Codex that still runs can write the
-  login back, so one that appears without a sign-in through APAS is then never
-  used, and is removed within seconds. The price: `codex login` by hand in that
-  `CODEX_HOME` no longer works. Sign in through APAS.
-- **A login that disappears is a sign-out too,** for example by Codex's own
-  `/logout` in one tab: every tab on that instance ends.
+- **A sign-out is final.** A Codex that still runs can write the login back, so
+  one that appears without a sign-in through APAS is then never used, and is
+  removed within seconds. The price: `codex login` by hand in that `CODEX_HOME`
+  no longer works. Sign in through APAS. For about 10 seconds after a sign-out
+  that can be refused: "Something that used the earlier login is still ending."
+- **A login that disappears is such a sign-out too,** for example by Codex's own
+  `/logout` in one tab: every tab on that instance ends, in every project. The
+  daemon wants proof first: no `auth.json` in three checks in a row, about 10
+  seconds, and then a private Codex that says nobody is signed in. The tabs
+  ended after 13 to 23 seconds in the tests. Until then new tabs and sign-ins
+  are refused. An empty file or no answer ends nothing.
 - **When `auth.json` changes,** a private Codex is asked whose login it is. If
   it is another account's, nobody is named any more. If that account was signed
   out here before, its login was written back, and the instance is signed out
@@ -3817,6 +3822,10 @@ session in ChatGPT's security settings.
   Codex is asked again, at least once a minute. Another person's login that is
   there meanwhile carries the first person's name until Codex answers, and ends
   with the first person's sign-out or access.
+- Known limit: a tab started or restored while the login file is missing, or its
+  directory unreadable, is refused without that proof.
+- Known limit: a Codex killed between writing its temporary `.auth-XXXXXX` and
+  renaming it leaves a file with a login that a sign-out does not remove.
 
 **A login ends by itself** when its person's account is suspended or they have
 no route left to that machine: not its owner, no active cluster membership that
@@ -3852,18 +3861,24 @@ long as `master` is newer, the next **Reboot to update** installs the newer CLI
 again. Rolling back only server or web keeps the tabs running, but nobody can
 sign out from APAS then, and under an older server no login ends by itself.
 
-**Rehearsed on 2026-12-28** with stand-in providers: 25 tabs of all five
-providers in 5 projects, updated from 26.11.77 to the new CLI, rebooted with an
-instance's tab, rolled back and updated again, each through the web's reboot
-request. Every live provider kept its process, terminal identity and scrollback,
-and `.apas` stayed byte-identical. A tab whose provider had already exited is
-started again, as before this change.
+**The update was rehearsed on 2026-12-28** with stand-in providers: 25 tabs of
+all five providers in 5 projects, updated from 26.11.77 to the new CLI, rebooted
+with an instance's tab, rolled back and updated again, each through the web's
+reboot request. Every live provider kept its process, terminal identity and
+scrollback, and `.apas` stayed byte-identical. A tab whose provider had already
+exited is started again, as before this change. Update, rollback and update
+again were repeated on the final code with the same result.
 
 **Test:** `cargo build -p apas -p apas-server`, then
 `python3 scripts/test_codex_instances.py`, on Linux with unprivileged user
 namespaces. It runs the real server and daemon on loopback with a stand-in
-`codex`, then searches all they wrote for codes, tokens, names and emails. No
-result on the finished code is recorded here yet.
+`codex`, then searches all they wrote for codes, tokens, names and emails. On
+2026-12-29, at d1612ab, it passed six times in a row, five at the default log
+level and once at `RUST_LOG=trace`, in about 2 minutes each, with no expected
+failure left. Gates on the finished code: server 656, shared 131 + 6 + 1, CLI
+815 + 3 (2 ignored), protocol 99 + 149, web 1,931 and native 152 tests, the
+static musl build, the macOS type check, and web lint, typecheck and production
+build.
 
 **Not tested** by either: real providers, so no real OpenAI sign-in, logout or
 limits; the OMP extension and autopilot; Codex's shared background server; pane
