@@ -4,7 +4,7 @@
 Build with cargo build -p apas -p apas-server first. A real server and a real
 daemon run with temporary accounts, homes and config directories and with a
 stand-in for Codex. No model service, browser, provider login or network is
-used. It takes two to four minutes.
+used. It takes three to five minutes.
 
 Everything runs in namespaces of its own (user, mount, process and network), so
 this needs Linux with unprivileged user namespaces:
@@ -72,11 +72,28 @@ def secret(kind, value):
     note("secret", kind=kind, value=value)
     return value
 
+def stored_login():
+    while True:
+        try:
+            return json.loads(auth.read_text())
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            # Another process is writing it.
+            time.sleep(0.01)
+
 def whose_login():
-    try:
-        return json.loads(auth.read_text())["tokens"]["account_id"]
-    except OSError:
-        return None
+    login = stored_login()
+    return login and login["tokens"]["account_id"]
+
+def whose_tab():
+    """The tab this runs in, as the pane host that started it has it."""
+    host = pathlib.Path(f"/proc/{os.getppid()}/cmdline").read_text().split("\0")
+    if "--runtime-dir" not in host:
+        return {}
+    folder = pathlib.Path(host[host.index("--runtime-dir") + 1])
+    tab = json.loads((folder / "runtime.json").read_text())
+    return {"project": tab["project_id"], "pane": tab["pane_id"], "terminal": tab["instance_id"]}
 
 if args != ["app-server"]:
     # First, because it drops what was typed before.
@@ -84,7 +101,7 @@ if args != ["app-server"]:
 # Something that outlives whoever does not look after it.
 child = subprocess.Popen(["sleep", "3600"], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-note("start", args=args, child=child.pid, login=whose_login(),
+note("start", args=args, child=child.pid, login=whose_login(), **whose_tab(),
      env={name: os.environ.get(name) for name in
           ("CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_ACCESS_TOKEN", "CODEX_API_KEY")})
 
@@ -138,10 +155,9 @@ def app_server():
         elif method == "account/login/cancel":
             ended.set()
         elif method == "account/read":
-            account = None
-            if auth.exists():
-                account = {"type": "chatgpt", "email": json.loads(auth.read_text())["email"],
-                           "planType": "pro"}
+            account = login = stored_login()
+            if login:
+                account = {"type": "chatgpt", "email": login["email"], "planType": "pro"}
             result = {"account": account, "requiresOpenaiAuth": True}
         elif method == "account/logout":
             auth.unlink(missing_ok=True)
@@ -168,10 +184,10 @@ def terminal():
     if not resumed:
         record("session_meta", id=sid, cwd=os.getcwd(), thread_source="user")
 
-    def keep_writing_the_login(login):
+    def keep_writing_the_login(login, pause):
         while True:
             auth.write_text(login)
-            time.sleep(0.05)
+            time.sleep(pause)
 
     print("stand-in Codex\r", flush=True)
     typed = bytearray()
@@ -182,6 +198,11 @@ def terminal():
             data = b""
         if not data:
             # Its terminal is closed.
+            if slow:
+                time.sleep(3)
+                auth.write_text(slow[0])
+                note("late")
+                child.kill()
             signal.pause() if stubborn else sys.exit()
         typed += data
         if not typed.endswith(b"\r"):
@@ -190,17 +211,24 @@ def terminal():
         typed.clear()
         if not prompt:
             continue
-        note("prompt", text=prompt, login=whose_login())
-        record("event_msg", type="task_started")
-        say("user", prompt)
-        if prompt == "be stubborn":
+        if prompt == "be slow":
+            # A Codex that takes three seconds to end when its terminal is
+            # closed, and stores a refreshed login on its way out.
+            slow.append(auth.read_text())
+            for number in (signal.SIGHUP, signal.SIGTERM):
+                signal.signal(number, signal.SIG_IGN)
+        if prompt in ("be stubborn", "never end"):
             # A Codex that does not end when asked, and stores its login anew.
             stubborn.append(True)
             for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
                 signal.signal(number, signal.SIG_IGN)
-            threading.Thread(target=keep_writing_the_login, args=(auth.read_text(),),
+            pause = 0.05 if prompt == "be stubborn" else 1
+            threading.Thread(target=keep_writing_the_login, args=(auth.read_text(), pause),
                              daemon=True).start()
-        elif prompt == "/logout":
+        note("prompt", text=prompt, login=whose_login())
+        record("event_msg", type="task_started")
+        say("user", prompt)
+        if prompt == "/logout":
             # Codex removes the login and ends.
             auth.unlink()
             sys.exit()
@@ -208,7 +236,7 @@ def terminal():
         record("event_msg", type="task_complete")
 
 
-stubborn = []
+stubborn, slow = [], []
 if args == ["app-server"]:
     app_server()
 else:
@@ -359,9 +387,11 @@ class Viewer(Socket):
         return receipt["reason"]
 
     def sign_in(self, instance, session=None):
-        """Start a sign-in. The code, as this person's page shows it."""
+        """Start a sign-in. Its code, as this person's page shows it."""
+        before = {event["value"] for event in self.test.events("secret")}
         self.change("sign_in", instance, session=session, notice=1)
-        shown = self.shows(instance, "a code", lambda one: one.get("signing_in", {}).get("code"))
+        shown = self.shows(instance, "a code", lambda one: (
+            code := one.get("signing_in", {}).get("code")) and code["user_code"] not in before)
         code = shown["signing_in"]["code"]
         assert shown["signing_in"]["mine"]
         assert code["verification_url"] == "https://auth.openai.com/codex/device"
@@ -429,7 +459,9 @@ class Person:
 
     def enter(self, code, **answer):
         """What the person does on OpenAI's page."""
-        answer = answer or {"account": self.account, "email": self.chatgpt}
+        if not answer:
+            answer = {"account": self.account, "email": self.chatgpt}
+            self.test.logins.append(self)
         path = self.test.control / ("answer-" + code)
         path.with_suffix(".new").write_text(json.dumps(answer))
         path.with_suffix(".new").rename(path)
@@ -438,19 +470,29 @@ class Person:
 class Tab:
     def __init__(self, test, viewer, project, instance=None):
         self.test, self.project, self.instance = test, project, instance
-        count = len(test.events("start"))
         result = viewer.add_tab(project, instance)
         assert result["status"] == "routed", result
-        self.pane = result["pane_id"]
-        self.process = self.next_process(count)
+        self.pane, self.process = result["pane_id"], None
+        self.started(viewer)
 
-    def next_process(self, count):
-        """The next terminal that starts on this tab's login."""
-        home = self.test.home_of(self.instance)
-        return eventually(lambda: next(
-            (event for event in self.test.events("start")[count:]
-             if event["args"] != ["app-server"] and event["home"] == str(home)), None),
-            "a tab's Codex")
+    def started(self, viewer):
+        """Wait for this tab's next Codex, until its terminal is reported running."""
+        before = self.process
+
+        def running():
+            last = [event for event in self.test.events("start")
+                    if (event.get("project"), event.get("pane")) == (self.project, self.pane)][-1:]
+            if not last or last[0] == before:
+                return None
+            shown = viewer.terminal(self)
+            return (shown["lifecycle"] == "running"
+                    and shown["instance_id"] == last[0]["terminal"] and last[0])
+        self.process = eventually(running, "a tab's Codex")
+        assert self.process["home"] == str(self.test.home_of(self.instance)), self.process
+
+    def reboot(self, viewer):
+        viewer.send("reboot_pane", session_id=self.project, pane_id=self.pane)
+        self.started(viewer)
 
     def type(self, viewer, text):
         count = len(self.test.events("prompt"))
@@ -516,7 +558,7 @@ enabled = false
                         APAS_CONFIG_DIR=str(self.config),
                         XDG_RUNTIME_DIR=str(self.runtime), TMUX_TMPDIR=str(self.runtime))
         self.server = self.daemon = self.machine = None
-        self.names, self.requests = [], []
+        self.names, self.requests, self.logins = [], [], []
         self.started = time.monotonic()
 
     def say(self, text):
@@ -529,6 +571,10 @@ enabled = false
             return subprocess.Popen(command, cwd=cwd, env=dict(self.env, **env), stdout=output,
                                     stderr=output, stdin=subprocess.DEVNULL)
 
+    @property
+    def log_level(self):
+        return {} if self.trace == "default" else {"RUST_LOG": self.trace}
+
     def start_server(self, log, **env):
         self.server = self.start([self.root / "bin/apas-server"], log, self.root, **env)
 
@@ -540,12 +586,30 @@ enabled = false
 
     def start_daemon(self, log, **env):
         self.daemon = self.start([self.root / "bin/apas", "daemon"], log, self.home,
-                                 CODEX_ACCESS_TOKEN=self.override, **env)
+                                 **{"CODEX_ACCESS_TOKEN": self.override, **env})
 
     @staticmethod
     def end(process, number=signal.SIGTERM):
         process.send_signal(number)
         process.wait(timeout=60)
+
+    def crash_daemon(self):
+        self.end(self.daemon, signal.SIGKILL)
+        eventually(lambda: not self.owner_page.view()["online"], "the machine offline")
+        # The input of its private Codex closed with it, which ends that program
+        # itself. Nobody was left to end what it had started.
+        for event in self.events("start"):
+            if event["args"] == ["app-server"]:
+                eventually(lambda: not runs(event["pid"]), "a private Codex to end")
+                if runs(event["child"]):
+                    os.kill(event["child"], signal.SIGKILL)
+
+    def replace_daemon(self):
+        connected = self.log("server-2.log").count("Daemon connected")
+        self.owner_page.send("reboot_daemon", machine_id=self.machine)
+        eventually(lambda: self.log("server-2.log").count("Daemon connected") > connected,
+                   "the replaced daemon", 90)
+        assert self.daemon.poll() is None, "the daemon replaces itself and keeps its process"
 
     # ---- What was recorded ----------------------------------------------
 
@@ -559,6 +623,16 @@ enabled = false
     @property
     def store(self):
         return self.config / "codex"
+
+    def record(self, instance, **changes):
+        """An instance in the daemon's list, changed first if no daemon runs."""
+        path = self.store / "instances.json"
+        listed = json.loads(path.read_text())
+        record = next(one for one in listed["instances"] if one["id"] == instance)
+        if changes:
+            record.update(changes)
+            path.write_text(json.dumps(listed))
+        return record
 
     def log(self, name):
         path = self.root / name
@@ -600,13 +674,13 @@ enabled = false
         assert result.returncode == 0, result
         return json.loads((folder / ".apas").read_text())["id"]
 
-    def share_project(self, person):
-        self.api(f"/cluster/projects/{self.project}/members", {"user_id": person.id},
+    def share_project(self, person, project=None):
+        self.api(f"/cluster/projects/{project or self.project}/members", {"user_id": person.id},
                  self.owner.token)
 
-    def unshare_project(self, person):
-        self.api(f"/cluster/projects/{self.project}/members/{person.id}", token=self.owner.token,
-                 method="DELETE")
+    def unshare_project(self, person, project=None):
+        self.api(f"/cluster/projects/{project or self.project}/members/{person.id}",
+                 token=self.owner.token, method="DELETE")
 
     def add_member(self, person):
         self.api("/cluster/members", {"email": person.email,
@@ -625,7 +699,6 @@ enabled = false
         name = f"{label} {secrets.token_hex(5)}"
         self.names.append(name.strip())
         instance = viewer.change("add", name=name)
-        # The answer comes before the list that has it.
         shown = viewer.shows(instance, "the new instance", lambda one: True)
         assert shown["name"] == name.strip() and shown["state"] == "signed_out", shown
         return instance
@@ -650,6 +723,7 @@ codex_path = "{self.codex}"
         self.an_empty_list_and_names()
         self.projects_and_people()
         self.one_time_codes()
+        self.sign_in_at_once()
         self.tabs_on_an_instance()
         self.sign_out_while_tabs_run()
         self.delete_while_a_tab_runs()
@@ -661,15 +735,18 @@ codex_path = "{self.codex}"
         self.share_revoked()
         self.membership_removed()
         self.account_suspended()
+        self.pane_host_of_an_earlier_login()
+        self.daemon_ends_during_a_sign_out()
+        self.expected_to_fail(self.codex_outlives_its_daemon, "it uses a login that came back")
         self.access_lost_while_the_machine_is_away()
         self.login_gone_before_access_ends()
+        self.daemon_started_in_a_tab()
         self.older_versions()
-        self.expected_to_fail(self.sign_in_nobody_asked_for, "the server believes a daemon that "
-                              "says who asked for a sign-in")
+        self.sign_in_nobody_asked_for()
         self.audit_history()
         self.end_everything()
         self.what_people_were_sent()
-        self.search("with RUST_LOG=" + self.trace)
+        self.search("with logging at " + self.trace)
 
     def an_empty_list_and_names(self):
         page = self.owner_page
@@ -798,6 +875,18 @@ codex_path = "{self.codex}"
         eventually(lambda: not self.left_behind(), "the private Codex processes to end")
         self.say("a sign-in that OpenAI refuses, and two that are cancelled")
 
+    def sign_in_at_once(self):
+        """Nobody has to wait after an add or a cancel."""
+        page = self.owner_page
+        self.names.append("Dunlin " + secrets.token_hex(5))
+        instance = page.change("add", name=self.names[-1])
+        page.sign_in(instance)
+        page.change("cancel_sign_in", instance)
+        page.sign_in_and_finish(instance)
+        page.change("delete", instance)
+        eventually(lambda: not page.instance(instance), "the instance to go")
+        self.say("a sign-in straight after an add, and straight after a cancelled one")
+
     def tabs_on_an_instance(self):
         owner, friend = self.owner_page, self.friend_page
         refused = owner.add_tab(self.project, self.b)
@@ -875,9 +964,7 @@ codex_path = "{self.codex}"
         # Someone else signs in. The conversation goes on with their login.
         friend.sign_in_and_finish(self.a, self.project)
         for tab in (self.tab, self.other_tab):
-            count = len(self.events("start"))
-            owner.send("reboot_pane", session_id=tab.project, pane_id=tab.pane)
-            tab.process = tab.next_process(count)
+            tab.reboot(owner)
             assert tab.process["login"] == self.friend.account, tab.process
         assert "resume" in self.tab.process["args"], self.tab.process
         owner.shows(self.a, "two running tabs", lambda one: one["running_tabs"] == 2)
@@ -924,7 +1011,7 @@ codex_path = "{self.codex}"
         self.tabs = [self.tab, self.other_tab, self.default_tab]
         was = [tab.process["pid"] for tab in self.tabs]
         self.end(self.server)
-        self.start_server("server-2.log", RUST_LOG=self.trace)
+        self.start_server("server-2.log", **self.log_level)
         self.reconnect_pages()
         for viewer in (self.owner_page, self.member_page, self.friend_page):
             shown = viewer.shows(self.a, "the login after the restart",
@@ -939,11 +1026,7 @@ codex_path = "{self.codex}"
         self.c = self.add_instance(self.owner_page, "Plover")
         self.member_page.sign_in(self.c)
         was = [tab.process["pid"] for tab in self.tabs]
-        connected = self.log("server-2.log").count("Daemon connected")
-        self.owner_page.send("reboot_daemon", machine_id=self.machine)
-        eventually(lambda: self.log("server-2.log").count("Daemon connected") > connected,
-                   "the replaced daemon", 90)
-        assert self.daemon.poll() is None, "the daemon replaces itself and keeps its process"
+        self.replace_daemon()
         shown = self.member_page.shows(self.c, "no sign-in", lambda one: one["can_sign_in"])
         assert shown["state"] == "signed_out", shown
         eventually(lambda: not self.left_behind(str(self.home_of(self.c))),
@@ -954,21 +1037,14 @@ codex_path = "{self.codex}"
     def daemon_crash(self):
         was = [tab.process["pid"] for tab in self.tabs]
         self.member_page.sign_in(self.c)
-        private = self.events("start")[-1]
-        assert private["args"] == ["app-server"] and runs(private["pid"]), private
-        self.end(self.daemon, signal.SIGKILL)
-        eventually(lambda: not self.owner_page.view()["online"], "the machine offline")
+        self.crash_daemon()
         for viewer in (self.owner_page, self.member_page):
             assert viewer.instance(self.a), "the last list stays"
             assert viewer.refused("sign_in", self.c, notice=1) == (
                 f"{HOST} is offline. Nothing was changed.")
-        self.start_daemon("daemon-2.log", RUST_LOG=self.trace)
+        self.start_daemon("daemon-2.log", **self.log_level)
         eventually(lambda: self.owner_page.view()["online"], "the machine online")
         self.still_running(self.tabs, was)
-        # Its input closed with the daemon, which ends the program itself. Nobody
-        # was left to end what it had started.
-        eventually(lambda: not runs(private["pid"]), "the crashed daemon's private Codex to end")
-        os.kill(private["child"], signal.SIGKILL)
         self.say("a daemon crash: offline changes are refused, and the tabs are taken back")
 
     def cleared(self, viewer):
@@ -986,14 +1062,34 @@ codex_path = "{self.codex}"
             tab.ended(self.owner_page, SIGNED_OUT)
 
     def share_revoked(self):
+        """What counts is whether a project that is left is on this machine."""
         assert self.owner_page.instance(self.a)["signed_in_by_email"] == self.friend.email
+        # One on another machine of the same owner.
+        elsewhere = str(uuid.uuid4())
+        machine, daemon = self.crafted_daemon("elsewhere-host", project=elsewhere)
+        self.owner_page.send("start_machine_project_cli", machine_id=machine, project_id=elsewhere,
+                             all_instances=True)
+        start = daemon.wait("start_project_cli", project_id=elsewhere)
+        daemon.send("project_runtime_started", request_id=start["request_id"],
+                    project_id=elsewhere, success=True)
+        self.share_project(self.friend, elsewhere)
+        # One of two on this machine.
+        self.share_project(self.friend, self.second)
+        self.unshare_project(self.friend, self.second)
+        time.sleep(2)
+        assert self.owner_page.instance(self.a)["state"] == "signed_in"
+        assert self.tab.runs() and self.other_tab.runs()
+        # The last one here.
         self.unshare_project(self.friend)
         self.cleared(self.friend_page)
         self.signed_out_by_server(self.a, self.tab, self.other_tab)
         assert self.default_tab.runs()
         assert self.friend_page.refused("sign_in", self.a, session=self.project,
                                         notice=1) == NO_ACCESS
-        self.say("a revoked project share: view cleared, login signed out, tabs ended")
+        self.unshare_project(self.friend, elsewhere)
+        daemon.close()
+        self.say("a revoked share: the login stays with another project on this machine, and ends "
+                 "with the last one, whatever is shared elsewhere")
 
     def membership_removed(self):
         self.member_page.sign_in_and_finish(self.a)
@@ -1026,6 +1122,137 @@ codex_path = "{self.codex}"
         self.member_page.shows(self.a, "the machine again", lambda one: one["can_sign_in"])
         self.say("a suspended account: view cleared and login signed out")
 
+    def pane_host_of_an_earlier_login(self):
+        """A pane host that outlived its login is not another person's tab.
+
+        A sign-out ends such hosts as well. So this puts the next login in place
+        by hand, as if a sign-out and a sign-in had passed the host by.
+        """
+        self.share_project(self.friend)
+        self.member_page.sign_in_and_finish(self.a)
+        self.tab.reboot(self.owner_page)
+        old = self.tab.process
+        assert old["login"] == self.member.account, old
+        self.crash_daemon()
+        assert runs(old["pid"]), "the pane host does not need the daemon"
+        home = self.home_of(self.a)
+        self.record(self.a, sign_in=secrets.token_hex(16), signed_in_by=self.friend.id,
+                    account={"email": self.friend.chatgpt, "plan": "pro"})
+        login = json.loads((home / "auth.json").read_text())
+        login["tokens"]["account_id"], login["email"] = self.friend.account, self.friend.chatgpt
+        (home / "auth.json").write_text(json.dumps(login))
+        self.start_daemon("daemon-2.log", **self.log_level)
+        self.tab.started(self.owner_page)
+        assert self.tab.process["login"] == self.friend.account, self.tab.process
+        assert "resume" in self.tab.process["args"], self.tab.process
+        eventually(lambda: not runs(old["pid"]) and not runs(old["child"]), "the old tab to end")
+        self.say("a pane host from an earlier login is ended, and the tab resumed on the new one")
+
+    def daemon_ends_during_a_sign_out(self):
+        """An accepted sign-out is finished, whatever becomes of the daemon."""
+        owner, home = self.owner_page, self.home_of(self.a)
+        came_late = False
+        for how in ["killed"] * 5 + ["replaced"]:
+            if how == "killed" and came_late:
+                continue
+            if owner.instance(self.a)["state"] == "signed_out":
+                self.member_page.sign_in_and_finish(self.a)
+                self.tab.reboot(owner)
+            # This keeps the sign-out from being done at once.
+            self.tab.type(owner, "be slow")
+            starts, late = len(self.events("start")), len(self.events("late"))
+            owner.change("sign_out", self.a)
+            if how == "killed":
+                self.crash_daemon()
+                assert (home / "auth.json").exists() and self.tab.runs()
+                assert self.record(self.a)["closing"]["what"] == "sign_out"
+                self.start_daemon("daemon-2.log", **self.log_level)
+                eventually(lambda: owner.view()["online"], "the machine online")
+            else:
+                self.replace_daemon()
+            new = owner.add_tab(self.project, self.a)
+            owner.shows(self.a, "the sign-out", lambda one: one["state"] == "signed_out")
+            eventually(lambda: not self.left_behind(str(home)), "every process on it to end", 20)
+            # If its pane host was not in time to end it, it has stored its login.
+            # For ten seconds the next daemon removes whatever comes back.
+            came_late |= how == "killed" and len(self.events("late")) > late
+            eventually(lambda: "closing" not in self.record(self.a), "the end of the sign-out", 30)
+            for _ in range(20):
+                assert not (home / "auth.json").exists(), "the login came back"
+                time.sleep(0.05)
+            assert owner.instance(self.a)["state"] == "signed_out"
+            self.tab.ended(owner, SIGNED_OUT)
+            if new["status"] == "routed":
+                eventually(lambda: owner.terminal_of(self.project, new["pane_id"]).get("status")
+                           == SIGNED_OUT, "the new tab to say why it did not start")
+                owner.close_tab(self.project, new["pane_id"])
+            tabs = [event for event in self.events("start")[starts:] if "pane" in event]
+            assert not any(event["home"] == str(home) for event in tabs), tabs
+        assert came_late, "none of these stored a login after the crash"
+        self.say("a sign-out is finished by the next daemon, after a crash and after a "
+                 "replacement, and no tab starts meanwhile")
+
+    def codex_outlives_its_daemon(self):
+        """Nobody ends this Codex, and it brings a signed-out login back for ever."""
+        owner, home = self.owner_page, self.home_of(self.a)
+        login = home / "auth.json"
+
+        def left_alone():
+            self.member_page.sign_in_and_finish(self.a)
+            self.tab.reboot(owner)
+            self.tab.type(owner, "never end")
+            owner.change("sign_out", self.a)
+            self.crash_daemon()
+            self.start_daemon("daemon-2.log", **self.log_level)
+            owner.shows(self.a, "the sign-out", lambda one: one["state"] == "signed_out")
+            return self.tab.runs()
+
+        # Its pane host may be just in time to end it.
+        if not any(left_alone() for _ in range(5)):
+            raise RuntimeError("Each of these was ended by its pane host")
+        old, starts = self.tab.process, len(self.events("start"))
+        try:
+            eventually(lambda: "closing" not in self.record(self.a), "the end of the sign-out", 30)
+            until, came_back = time.monotonic() + 12, 0
+            while time.monotonic() < until:
+                came_back += login.exists()
+                assert owner.instance(self.a)["state"] == "signed_out", "the login is used again"
+                time.sleep(0.05)
+            assert came_back and runs(old["pid"]), "this has not tried anything"
+            new = owner.add_tab(self.project, self.a)
+            if new["status"] == "routed":
+                eventually(lambda: owner.terminal_of(self.project, new["pane_id"]).get("status")
+                           == SIGNED_OUT, "the new tab to say why it did not start")
+                owner.close_tab(self.project, new["pane_id"])
+            started = [one for one in self.events("start")[starts:] if "pane" in one]
+            assert not any(one["home"] == str(home) for one in started), started
+        finally:
+            for pid in (old["pid"], old["child"]):
+                if runs(pid):
+                    os.kill(pid, signal.SIGKILL)
+            if owner.instance(self.a)["state"] != "signed_out":
+                owner.ask("sign_out", self.a)
+            owner.shows(self.a, "the sign-out", lambda one: one["state"] == "signed_out")
+            eventually(lambda: "closing" not in self.record(self.a), "the end of the sign-out", 30)
+            eventually(lambda: not login.exists(), "the login to be removed again")
+            eventually(lambda: not self.left_behind(str(home)), "every process on it to end")
+        self.say("a Codex that nobody ended writes its login back, and nothing uses it")
+
+    def daemon_started_in_a_tab(self):
+        """The machine's own login is not that of the tab somebody typed in."""
+        home = self.home_of(self.a)
+        self.end(self.daemon)
+        self.start_daemon("daemon-2.log", CODEX_HOME=str(home), CODEX_ACCESS_TOKEN="",
+                          CODEX_SQLITE_HOME=str(home.parent / "sqlite"), CODEX_API_KEY="",
+                          **self.log_level)
+        eventually(lambda: self.owner_page.view()["online"], "the machine online")
+        tab = Tab(self, self.owner_page, self.second)
+        assert tab.process["login"] == "account-default", tab.process
+        env = dict(tab.process["env"])
+        assert not env.pop("CODEX_SQLITE_HOME").startswith(str(self.store)), tab.process
+        assert not any(env.values()), tab.process
+        self.say("a daemon started in a tab on an instance keeps the machine's own login")
+
     def access_lost_while_the_machine_is_away(self):
         self.member_page.sign_in_and_finish(self.a)
         self.end(self.daemon)
@@ -1034,7 +1261,7 @@ codex_path = "{self.codex}"
         self.remove_member(self.member)
         self.cleared(self.member_page)
         assert (self.home_of(self.a) / "auth.json").exists()
-        self.start_daemon("daemon-2.log", RUST_LOG=self.trace)
+        self.start_daemon("daemon-2.log", **self.log_level)
         self.signed_out_by_server(self.a)
         self.say("a membership removed while the machine is away: signed out at its first report")
 
@@ -1068,9 +1295,11 @@ codex_path = "{self.codex}"
         asked = self.log("server-2.log").count(ending)
         time.sleep(8)
         assert self.log("server-2.log").count(ending) == asked, "the server keeps asking"
-        answered = self.log("server-2.log").count("refused to end the Codex login")
-        self.say(f"access that ends after the login did: the server does not ask again. It asked "
-                 f"{asked} times so far, and logged {answered} answers as refusals")
+        # Only the one that came while the sign-out was still at work.
+        refused = self.log("server-2.log").count("a machine refused to end a Codex login")
+        assert refused <= 1, refused
+        self.say(f"access that ends after the login did: the server asked {asked} times so far, "
+                 "and does not ask again")
 
     def older_versions(self):
         """A daemon and a page from before Codex instances."""
@@ -1099,12 +1328,12 @@ codex_path = "{self.codex}"
         assert tab.process["login"] == "account-default"
         self.say("an older daemon and an older page are sent nothing and offered Default")
 
-    def crafted_daemon(self, hostname, *capabilities):
+    def crafted_daemon(self, hostname, *capabilities, project=None):
         """A machine of the owner whose daemon is this test."""
         machine_id, daemon = str(uuid.uuid4()), Socket(self.port, "/ws/daemon")
         machine = dict(machine_id=machine_id, hostname=hostname, os="linux", arch="x86_64",
                        daemon_version="26.12.1")
-        project = dict(project_id=self.project, name="work", path="/crafted/work",
+        project = dict(project_id=project or self.project, name="work", path="/crafted/work",
                        is_running=False)
         daemon.send("register", token=self.owner.token, machine=machine, projects=[project],
                     capabilities=["project_policy_v1", "project_instances_v1", *capabilities])
@@ -1133,30 +1362,32 @@ codex_path = "{self.codex}"
                                "the crafted list")[0]
             assert not shown.get("signing_in", {}).get("mine"), "the member is offered Continue"
             assert code not in json.dumps(self.member_page.messages), "the member is shown a code"
+            asked = daemon.wait("codex_instance")["command"]
+            assert asked["action"] == {"type": "cancel_sign_in", "instance_id": instance}, asked
         finally:
             daemon.close()
             self.remove_member(self.member)
+        self.say("a machine cannot show a person a code they did not ask for")
 
     def expected_to_fail(self, scenario, why):
-        """A known defect. The run goes on, and says when the mark can go."""
+        """For a known defect: the run goes on. Without the defect it fails."""
         try:
             scenario()
         except AssertionError as error:
             self.say(f"EXPECTED FAILURE, {why}: {error}")
         else:
-            self.say(f"{scenario.__name__} passes now: remove its mark ({why})")
+            raise AssertionError(f"{scenario.__name__} passes now: remove its mark ({why})")
 
     def audit_history(self):
         rows = self.audit()
         assert all(row["target"] == ("cluster", self.owner.id) for row in rows), rows
         assert all(row["machine_id"] == self.machine for row in rows), rows
         for row in rows:
-            assert row["instance_id"] in (self.a, self.b, self.c), row
+            assert re.fullmatch("[0-9a-f]{12}", row["instance_id"]), row
         starts = self.audit("codex_instance_sign_in_started")
         assert starts and all(row["notice"] == 1 for row in starts), starts
         completed = [row["actor"] for row in self.audit("codex_instance_signed_in")]
-        logins = sum(event["method"] == "account/read" for event in self.events("call"))
-        assert len(completed) == logins, (completed, logins)
+        assert completed == [person.id for person in self.logins], completed
         assert {row["actor"] for row in self.audit("codex_instance_added")} == {self.owner.id}
         ended = [row for row in self.audit("codex_instance_signed_out") if "source" in row]
         assert {row["source"] for row in ended} == {"access_ended"}, ended
@@ -1323,7 +1554,8 @@ if __name__ == "__main__":
     parser.add_argument("--cli", type=Path, help="Another apas, such as the static release build")
     parser.add_argument("--server", type=Path, help="Another apas-server")
     parser.add_argument("--work-dir", default="/var/tmp", help="A directory on a local disk")
-    parser.add_argument("--trace", default="trace", help="RUST_LOG in the second half")
+    parser.add_argument("--trace", default="trace", metavar="LEVEL",
+                        help="RUST_LOG in the second half, or default to leave it unset")
     parser.add_argument("--limit", type=int, default=900, help="Seconds until it gives up")
     parser.add_argument("--keep", type=Path, help="Copy what was written to this directory")
     parser.add_argument("--tail", type=int, default=4000, help=argparse.SUPPRESS)
