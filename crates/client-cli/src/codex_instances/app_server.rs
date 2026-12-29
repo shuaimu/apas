@@ -116,6 +116,16 @@ struct Groups {
     holds: usize,
 }
 
+impl Groups {
+    /// Signal a group and take it off the list. Only with the list in hand: its
+    /// leader is reaped after it has left the list, so until then the id is its.
+    fn end(&mut self, pid: i32) {
+        if self.running.remove(&pid) {
+            kill_group(pid);
+        }
+    }
+}
+
 /// Nothing starts while this exists.
 pub(super) struct Hold(Arc<Processes>);
 
@@ -168,10 +178,7 @@ impl Processes {
     }
 
     fn end(&self, pid: i32) {
-        let mut groups = self.groups();
-        if groups.running.remove(&pid) {
-            kill_group(pid);
-        }
+        self.groups().end(pid);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -191,10 +198,14 @@ impl Processes {
     /// End every process now, without waiting for it to finish what it does.
     /// Take a [`Hold`] first.
     pub fn end_all(&self) {
-        let ended: Vec<i32> = self.groups().running.drain().collect();
-        for pid in &ended {
-            kill_group(*pid);
-        }
+        let ended = {
+            let mut groups = self.groups();
+            let running = groups.running.clone();
+            for pid in &running {
+                groups.end(*pid);
+            }
+            running
+        };
         // Reap them here: after an `exec` nobody else would.
         let deadline = Instant::now() + Duration::from_secs(2);
         for pid in ended {
@@ -211,6 +222,8 @@ impl Processes {
 }
 
 fn kill_group(pid: i32) {
+    #[cfg(test)]
+    tests::ON_SIGNAL.with_borrow(|look| look.iter().for_each(|look| look()));
     // SAFETY: signals only the group this module started.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
 }
@@ -538,6 +551,43 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    thread_local! {
+        /// Called just before this thread signals a group.
+        pub(super) static ON_SIGNAL: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Without the list in hand another task could reap the leader first, and
+    /// the system give its id to somebody else's process.
+    #[tokio::test]
+    async fn a_group_is_signalled_while_nobody_can_reap_its_leader() {
+        let processes = Arc::new(Processes::default());
+        let signals = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, looked_at) = (signals.clone(), processes.clone());
+        ON_SIGNAL.set(Some(Box::new(move || {
+            assert!(looked_at.0.try_lock().is_err(), "the list is free");
+            seen.set(seen.get() + 1);
+        })));
+        let start = || async {
+            let mut command = Command::new("sleep");
+            processes.start(command.arg("600")).await.ok().unwrap()
+        };
+        let (mut one, _group) = start().await;
+        let (mut two, _other_group) = start().await;
+        processes.end_all();
+        assert_eq!(signals.get(), 2);
+        assert!(processes.is_empty());
+        // One at a time, and never twice.
+        let (mut three, group) = start().await;
+        drop(group);
+        processes.end_all();
+        assert_eq!(signals.get(), 3);
+        for child in [&mut one, &mut two, &mut three] {
+            let _ = child.wait().await;
+        }
+        ON_SIGNAL.set(None);
+    }
 
     #[test]
     fn a_configured_program_is_used_only_when_it_can_run() {
