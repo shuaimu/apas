@@ -208,7 +208,8 @@ A Claude agent with shell access can use `apas run` to open a Codex tab.
 Start the project in APAS first. The server, project host and calling CLI
 must support tasks. The host needs the provider installed and signed in.
 Codex tasks require a Linux host so APAS can identify the exact conversation
-when several tabs use the same directory. `--provider claude` also works.
+when several tabs use the same directory. They use the machine's own Codex
+login. `--provider claude` also works.
 
 From the project directory, after `apas login`, this example uses `jq` to
 keep the task ID across commands.
@@ -313,6 +314,55 @@ That transcript is what gives a terminal pane its conversation view, its token
 counts, and its working/idle state. Questions a Claude or OMP agent asks appear
 there and can be answered there, and typed messages go straight into the live
 pty. OpenCode has no question interface.
+
+### More than one Codex login on a machine
+
+> Not released yet as of 2026-12-28. Nobody has tried it with a real OpenAI
+> account so far.
+
+A machine has its own Codex login, called **Default**. It can keep further
+**Codex logins** beside it, each with a name, and a new Codex tab can start on
+any of them. Some of your tabs can then spend one ChatGPT account's Codex limit
+and some another's, in the same project.
+
+- **Add a login.** Only the machine's owner can. Use **Codex logins** on the
+  Machines page, or **Add a login** under Codex in the `+` menu. The new login
+  is signed out until someone signs in.
+- **Sign in, also from a phone.** Press **Sign in** beside the login, on the
+  Machines page or where you choose a login for a new tab. Read the notice, and
+  press **I understand, get a code**. **Copy code and open page** opens
+  OpenAI's page, where you enter the code with your own ChatGPT account. You
+  can leave the APAS page meanwhile. If your browser drops the connection, open
+  the login again: the code is still there until it expires, after 15 minutes
+  at most. If ChatGPT says device codes are turned off, turn them on in its
+  security settings. Only enter a code for a sign-in you started yourself.
+- **Choose a login for a tab.** Pick Codex in the `+` menu, or in **Add agent**
+  on a phone. If the machine has named logins, a **Codex login** step asks which
+  one to use. The tab keeps that login. It never changes to Default by itself.
+- **Sign out.** You can sign out a login you signed in to, and the machine's
+  owner can sign out any. Its tabs stop. To continue one of them, sign in again
+  and reboot the tab's agent. To be sure, also end the session in ChatGPT's
+  security settings.
+
+**Before you sign in on someone else's machine:**
+
+- Your login is a file on that machine. Its owner, and any agent or person who
+  can use a terminal tab there, can read and copy it. APAS cannot prevent that.
+- Everyone who may run tabs on that machine can use your login and spend your
+  Codex quota, without asking you. They also see your ChatGPT email and plan,
+  your APAS email and how much of your limit is used.
+- [OpenAI's terms](https://openai.com/policies/terms-of-use/) say you may not
+  share your credentials or make your account available to anyone else. Letting
+  others use your login may break them, and it is your account that is at risk.
+  Agree on this with the machine's owner first.
+- The APAS server passes on the code. It never receives the login itself.
+- APAS signs your login out when you lose access to the machine. If the machine
+  is offline then, that happens when it comes back. Ending the session at
+  ChatGPT does not have to wait for it.
+
+CLI tasks (`apas run`) always use the Default login. A machine whose home is on
+NFS needs the directory described under "Pane hosts" before it can keep named
+logins. `AGENTS.md` has the operator's side.
 
 ### Pi is retired; OMP remains
 

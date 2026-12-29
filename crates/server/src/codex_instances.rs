@@ -1085,7 +1085,13 @@ async fn end_lost_logins(state: &AppState, machine_id: Uuid, people: Option<&[Uu
     let Some(machine) = state.sessions.codex_machine(&machine_id) else {
         return;
     };
-    let Some(report) = machine.report.filter(|_| machine.online) else {
+    // A daemon that cannot use its instances can end none either. The next
+    // list it sends comes here again.
+    let usable = |reason: &Option<String>| machine.online && reason.is_none();
+    let report = machine
+        .report
+        .filter(|report| usable(&report.unavailable_reason));
+    let Some(report) = report else {
         return;
     };
     let logins = state

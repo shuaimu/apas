@@ -93,7 +93,7 @@ If a part needs a change in another part's file, ask that part's agent for it.
 
 ## 8. Runbook and rollout
 
-- [ ] 8.1 `AGENTS.md`: a section on Codex instances (storage, who may do what, no isolation, what the server sees, OpenAI's terms, rollback), and corrections where it says that `CODEX_HOME` is the ordinary one. A short part in `README.md` for people who sign in
+- [x] 8.1 `AGENTS.md`: a section on Codex instances (storage, who may do what, no isolation, what the server sees, OpenAI's terms, rollback), and corrections where it says that `CODEX_HOME` is the ordinary one. A short part in `README.md` for people who sign in
 - [ ] 8.2 The owner answered question 1 in `design.md`: use is shared, although OpenAI's terms conflict with it. Do not ask anyone else to sign in before the owner has accepted that risk together with them
 - [ ] 8.3 Deploy the server, then the web, then push the CLI. A machine gains the feature at its next daemon reboot, which its owner decides
 - [ ] 8.4 Record the rollout and what was not checked

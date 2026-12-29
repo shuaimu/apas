@@ -256,7 +256,8 @@ interactive terminal in a running project. A script or another agent can use
 See the README for a complete example and exit codes. There is no schedule,
 worker grant, verification or publication step. The tab shares the project's
 checkout and terminal permissions, including the provider's existing approval
-settings. Keep untrusted input out of prompts.
+settings. A Codex task always uses the machine's Default login, never a named
+one (see "Named Codex instances"). Keep untrusted input out of prompts.
 
 The command process uses `--token`, `APAS_TOKEN` or the saved APAS login, in
 that order. It makes authenticated requests under `/projects/tasks` without
@@ -798,10 +799,13 @@ apas/
 │   │   │   ├── worktree.rs    # Isolated worktree creation/diff/cleanup
 │   │   │   ├── claude.rs      # Claude process wrapper
 │   │   │   ├── terminal_pane.rs # Pty host for kind:"terminal" panes (portable-pty)
+│   │   │   │                #   (terminal_pane/provider_group.rs: which process group may be signalled)
+│   │   │   ├── codex_instances/ # Named Codex logins on this machine: storage, sign-in, sign-out, limits
 │   │   │   ├── omp_activity.mjs # Extension loaded into every OMP tab: activity, questions, autopilot loop
 │   │   │   ├── omp_autopilot.rs # Autopilot: files between the CLI and a tab, request exchange, state relay
 │   │   │   └── mode/
 │   │   │       ├── dual_pane.rs # Interactive pane runtime and transcript watchers
+│   │   │       │                #   (dual_pane/codex_tabs.rs: tabs on a named Codex login)
 │   │   │       ├── hybrid.rs    # Legacy single-pane local CLI + streaming
 │   │   │       ├── local.rs     # Offline mode
 │   │   │       └── remote.rs    # Remote-only mode
@@ -815,10 +819,12 @@ apas/
 │   │   │   ├── db/          # SQLite database
 │   │   │   ├── open_state.rs # Open and Close: tab owners, authority, the starts and stops sent
 │   │   │   │                #   (open_state/follow.rs: what a registering machine is sent)
+│   │   │   ├── codex_instances.rs # Named Codex logins: who may do what, and when a login ends
 │   │   │   ├── session/     # Session manager (instances.rs: a session's per-machine attachments;
 │   │   │   │                #   pane_launches.rs: pane ids and new panes in flight;
 │   │   │   │                #   autopilot.rs: each OMP tab's reported autopilot and request routing;
-│   │   │   │                #   open_state.rs: the per-project lock, each machine's outcome and part)
+│   │   │   │                #   open_state.rs: the per-project lock, each machine's outcome and part;
+│   │   │   │                #   codex_instances.rs, codex_people.rs: each machine's last report, whose login it is)
 │   │   │   └── routes/
 │   │   │       ├── project_join.rs # GET /projects/by-remote and clone-to-join
 │   │   │       ├── ws_cli.rs  # CLI WebSocket handler, pane/session replay
@@ -829,6 +835,7 @@ apas/
 │       ├── src/
 │       │   ├── lib.rs
 │       │   ├── autopilot.rs # Autopilot wire types: spec, actions, state, summary, marker
+│       │   ├── codex_instances.rs # Named Codex logins: wire types, limits on names and numbers
 │       │   └── messages.rs  # Shared WebSocket/machine message types
 │       └── Cargo.toml
 │
@@ -843,6 +850,7 @@ apas/
 │       │   │   ├── apps/              # Build, preview, checks, versions and release
 │       │   │   ├── overview/         # The Overview page and its shared parts
 │       │   │   ├── workers/          # Responsibilities, backlog and exact-run results
+│       │   │   ├── codex/            # Named Codex logins: list, sign-in, choice for a new tab
 │       │   │   ├── tabs/             # Pane tabs, task bars, diff modal
 │       │   │   │   └── TerminalPane.tsx  # xterm.js view for kind:"terminal" panes
 │       │   │   ├── chat/             # Message display
@@ -855,6 +863,7 @@ apas/
 │       │       ├── tabHosts.ts       # Which machine runs each tab, and why a tab cannot be used
 │       │       ├── projectOpenState.ts # The one model of open/closed: state, each machine's part, Open and Close
 │       │       ├── machineChoice.ts  # The "Run on" step for a new tab
+│       │       ├── codexInstances.ts # Named Codex logins: parsing, the sign-in notice, texts, choices
 │       │       ├── autopilot.ts      # Autopilot: frame parsing, the control's model, texts
 │       │       ├── autopilotTemplates.ts # Built-in prompts the Start autopilot dialog offers
 │       │       ├── launchProfileLabels.ts # Catalog names for launch-profile keys and providers
@@ -1141,6 +1150,12 @@ to server to web), and `negotiated_capabilities` on `ServerToCli::Registered`. E
 `ServerToCli::scope()`, which routes it; see "A project's tabs can run on several
 machines".
 
+Named Codex instances add `ChangeCodexInstance` (web to server),
+`ServerToDaemon::CodexInstance`, `CodexInstances` and `CodexInstanceReceipt`
+(daemon to server, and server to web), and an optional `codex_instance` on
+`AddPane` and `PaneConfig`. They belong to a machine, so they travel on the
+daemon's connection and not on a project's.
+
 `WebToServer::UpdateProjectFlags` carries the project policy flags from the web
 to the server. The server **rejects the whole message from anyone who is neither
 the project owner nor the operator of the cluster hosting it**
@@ -1179,7 +1194,8 @@ cargo run -p apas
 ```
 
 ### Environment Variables
-- `RUST_LOG`: Logging level (e.g., `info`, `debug`)
+- `RUST_LOG`: Logging level (e.g., `info`, `debug`). The WebSocket library stays
+  at `info` in the server and the CLI, so that no message is logged whole
 - `NEXT_PUBLIC_WS_URL`: WebSocket URL for web frontend (default: `wss://apas.mpaxos.com`)
 
 ## Deployment
@@ -1495,6 +1511,11 @@ Every function it had is still there.
   `all_instances: false` (see "A project is open or closed"). Reboot stays
   per machine; its dialog title names the
   machine, and "Reboot to update" and `rebootEffectNote` keep their wording.
+- **Codex logins** (not deployed as of 2026-12-28) is a section of the Machines
+  view with one block per machine: its named logins, whose they are, and Add,
+  Rename, Sign in, Sign out and Delete for whoever may use each. Someone who
+  has only a project share reaches the same list from the login step of a new
+  Codex tab. See "Named Codex instances".
 - **The DeepSeek API key is never shown, prefilled or kept in browser
   state.** It used to sit in plain text in an input on every machine card.
   One "DeepSeek keys" list says whether each machine has a key and offers Set
@@ -1564,6 +1585,15 @@ A **cluster share** grants compute only on the membership's machine allowlist
 and applies its configured default launch profile to projects that member
 creates there. It never grants conversation or policy visibility for a project
 the member neither owns nor explicitly belongs to.
+
+**Either share also reaches the machine's named Codex logins,** the one piece of
+provider configuration it touches. On a machine where the share lets a person
+run tabs, they see the names, ChatGPT emails, plans and limits of those logins,
+may start a Codex tab on any of them, and may sign in to a signed-out one. A
+project share does this only for machines of the project's owner. Adding,
+renaming and deleting stay with the machine's owner. Ending the share signs out
+the logins that person made there, unless they have another route to the
+machine. See "Named Codex instances".
 
 The two grants compose for third-party hosting. If a session's host is neither
 the caller nor the canonical project owner, the caller needs both ordinary
@@ -2832,7 +2862,8 @@ section (`apas config set summary_enabled|summary_adapter|summary_model|
 summary_allow_cross_provider ...`; the settings are read when a project
 starts, so a change needs a project restart or a daemon reboot). Adapters:
 `claude`, `codex` and, since 2026-11-14, `omp` (`crates/client-cli/src/
-summary_runner.rs`). A job for a tab whose provider differs from the
+summary_runner.rs`). `codex` always runs on the machine's Default login, also
+for a tab on a named one. A job for a tab whose provider differs from the
 summarizer's is refused with "Cross-provider summarization is disabled on
 this CLI host" unless `summary_allow_cross_provider` is true. The check
 compares APAS tab types, not backends: an OMP tab running on the OpenAI/Codex
@@ -2929,12 +2960,18 @@ otherwise have had to volunteer.
   **Codex 0.159/0.160 can instead use a shared managed daemon.** Its rollout
   descriptors belong to neither the TUI's group nor its children, which left all
   three TLA–RS Codex conversations empty while their terminals worked. APAS
-  queries the user's existing Codex control socket for loaded-thread metadata
-  and each thread's live `codex_tui` MCP origin. That loopback listener must be
-  owned by the pane's process group, and the rollout's id, cwd and user-thread
-  metadata must agree. Shared cwd or daemon ancestry alone proves nothing.
+  queries the existing control socket of the tab's own Codex home for
+  loaded-thread metadata and each thread's live `codex_tui` MCP origin. That
+  loopback listener must be owned by the pane's process group, and the
+  rollout's id, cwd and user-thread metadata must agree. Shared cwd or daemon
+  ancestry alone proves nothing.
   Multiple matching user threads are ambiguous and never selected by recency.
-  Queries are batched across panes and bounded to two seconds per poll.
+  Queries are batched across panes and bounded to two seconds per poll, for all
+  Codex homes together. They are asked at the same time, and one that hangs or
+  fails costs only its own tabs that poll. Every lookup, this one and the
+  others here, takes the home of the tab it is for (`transcript::CodexHome`)
+  and never tries another: two homes can hold conversations from one
+  directory, and one of them may be another person's.
   This reads client-maintained metadata; it neither invokes an MCP tool nor
   asks the model to report itself, and it sends no prompt to the provider.
 
@@ -2962,13 +2999,16 @@ otherwise have had to volunteer.
   replaying the whole file: repairing previously missing history requires a
   separate bounded recovery, not resetting every pane's cursor.
 
-  Codex's rollout files, authentication and configuration stay in the user's
-  ordinary `CODEX_HOME`, which can be shared by the cluster. Its WAL-mode
-  SQLite runtime state cannot: APAS sets `CODEX_SQLITE_HOME` on every Codex
-  pane to the private host-local `/var/tmp/apas-codex-sqlite-<uid>` directory.
+  On the Default login, Codex's rollout files, authentication and configuration
+  stay in the user's ordinary `CODEX_HOME`, which can be shared by the cluster.
+  Its WAL-mode SQLite runtime state cannot: APAS sets `CODEX_SQLITE_HOME` on
+  every such pane to the private host-local `/var/tmp/apas-codex-sqlite-<uid>`
+  directory.
   The launcher creates or tightens that directory to `0700` and rejects a
   symlink, non-directory or path owned by another user. Never move this path
   back under the NFS-mounted home; different hosts may run Codex concurrently.
+  A tab on a named Codex instance has all of this, SQLite included, in that
+  instance's own directory instead; see "Named Codex instances".
 - **opencode** — OpenCode owns its `ses_*` identifiers, so APAS asks
   `opencode session list --format json` for the newest session whose directory
   exactly matches the pane cwd, then reads it with `opencode export <id>`.
@@ -3251,7 +3291,9 @@ A new OMP tab from the desktop `+` is labelled "OMP N", and its icon in the tab
 bar is titled OMP and coloured violet. Until 2026-11-13 both were Claude's.
 
 APAS does not install Claude, Codex or OpenCode, and does not choose any
-provider's model provider or authenticate it. **It installs OMP by itself**
+provider's model provider or authenticate it. The exception is a named Codex
+instance, whose device-code sign-in APAS starts and shows; the Default login
+stays the person's own to make. **It installs OMP by itself**
 (since 2026-11-15) when an OMP tab is opened, restored or rebooted on a
 machine with no `omp` on the daemon's PATH, no verified host-local copy and
 nothing at `~/.local/bin/omp`, and only when `omp_path` is the bare name or
@@ -3292,6 +3334,11 @@ OMP's last verified local version migrates to the new store; the old files
 remain available to any running panes. Claude, Codex, and pane hosts copy
 fresh from their configured installations at their next launch. Use the UID
 rather than a username so a rename does not silently change binary ownership.
+
+The same directory holds the machine's named Codex logins, in `codex/`. For
+those there is **no `/var/tmp` fallback**: a machine that is not provisioned
+and has its config directory on NFS keeps none. So this directory can contain
+credentials. Do not copy, back up or loosen it as if it were a cache.
 
 For a **native OMP binary**, APAS checks for updates when launching a new OMP
 terminal pane and applies them to an isolated **host-local** candidate via
@@ -3503,6 +3550,16 @@ This removes the CLI process from the provider's lifetime: a transport-only
 turns untouched, while `Reboot CLI` prepares the update first and then adopts
 the same hosted terminal processes after `exec`.
 
+**A tab adopts only a host on its own Codex login:** the same instance, or
+Default, and the same sign-in to it. A host whose instance was signed out,
+signed in again or deleted meanwhile is ended. If the login can be used, the
+tab gets a fresh Codex that resumes the conversation; if not, it says why. The
+login is in the host's tmux session name, `ph_<pane>_<8 characters>` for
+Default and every other provider, with `_codex_<instance id>_<digest of the
+sign-in>` after it for an instance. It is there and not in `runtime.json`
+because a host from an older APAS rewrites that file and drops fields it does
+not know. Keep the name's form.
+
 **`Reboot CLI` replaces the whole instance, because the CLI *is* the daemon.**
 Projects run inside one process, so there is no smaller unit whose replacement
 changes the running version. The project-scoped button and the Machines page's
@@ -3575,9 +3632,10 @@ Pane-host state is host-local, volatile, and outside the project directory:
   verified to run before use; any failure falls back to the shared path.
 - Project/runtime directories are `0700`; `runtime.json`, `credential`, the
   Unix socket, and reboot `handoff.json` are `0600`.
-- `runtime.json` contains identity, protocol, tmux session, and socket paths,
-  but no credential or terminal content. The random 256-bit credential is in a
-  separate owner-only file and is never sent to providers or the server.
+- `runtime.json` contains identity, protocol, tmux session (whose name holds the
+  id of a named Codex instance), and socket paths, but no credential or terminal
+  content. The random 256-bit credential is in a separate owner-only file and
+  is never sent to providers or the server.
 - Raw detached output remains only in the pane-host's bounded in-memory ring;
   it is not written to `.apas`, SQLite, JSONL, or a spool file.
 
@@ -3612,7 +3670,19 @@ Pane close, provider switch/reboot, project stop/suspension, and project
 deletion bypass grace: they tombstone the project, authenticate shutdown where
 possible, terminate the provider process group, kill the exact pane-host tmux
 session, and remove local runtime files. An unexpected orphan self-terminates
-when its lease expires.
+when its lease expires. Signing out or deleting a named Codex instance ends the
+hosts of its tabs the same way, in every project.
+
+**A process group is signalled only while it is provably the provider's**
+(`terminal_pane/provider_group.rs`). Once a provider has been reaped, its number
+can become another tab's agent's, and a host can outlive its provider by days.
+So a signal needs one of two proofs: the provider has not been reaped yet, or a
+process seen in the group before, by pid and start time, is still in it. Never
+call `kill(-pgid)` with a remembered number. For a provider that has exited the
+daemon sends the host `EndExited`, not `Shutdown`. A host from an older APAS
+cannot read it, which is intended: it would signal without that check, and its
+tmux session is killed either way. A tab on a named instance gets 2 seconds to
+end by itself, then SIGTERM, and SIGKILL 2 seconds later.
 
 Operational inspection must not print `credential` contents. Safe checks are:
 
@@ -3643,6 +3713,133 @@ running compatible hosts should be allowed to close normally or stopped by a
 new daemon. Forcing an old CLI/daemon to clean them up interrupts active
 terminal turns.
 
+## Named Codex instances
+
+Beside its own Codex login, the `~/.codex` of the user APAS runs as and now
+called **Default**, a machine can keep up to 20 **named Codex instances**. Each
+is a Codex home of its own with its own login, usually another person's, and a
+new Codex tab starts on the login chosen for it. The web says **Codex logins**.
+A *project instance* is something else: one machine's runtime of a project.
+Design record: `openspec/changes/add-named-codex-instances/`. **Not deployed**
+as of 2026-12-28.
+
+**Storage** is on one machine's local disk, owned by the user APAS runs as:
+
+```
+<root>/              0700
+  instances.json     0600  ids, names, who signed in, ChatGPT email and plan
+  instances.lock     0600
+  <id>/              0700  12 hexadecimal characters
+    home/            0700  CODEX_HOME: config.toml, auth.json, sessions/
+    sqlite/          0700  CODEX_SQLITE_HOME
+    usage.json       0600  the last known limits
+```
+
+- `<root>` is `/var/lib/apas/users/<uid>/codex` on a provisioned machine (see
+  "Terminal panes"), otherwise `<CLI config directory>/codex` if that is on a
+  local disk. With neither, the machine keeps no instances and says so. With
+  `APAS_CONFIG_DIR` set, only the config directory counts.
+- **Never on NFS:** every machine that mounts the home would refresh the same
+  login's tokens. Machines with one home share no instance, and the shared
+  `.apas` holds only the opaque id. A backup of `/var/lib/apas` copies logins.
+
+**Who may do what** is decided by the server (`may_*` in
+`crates/server/src/codex_instances.rs`). "People with access" are active members
+of the owner's cluster who may use this machine, and people who may run tabs
+there through a project of the machine's owner.
+
+| | Machine's owner | People with access | Others |
+| --- | --- | --- | --- |
+| See names, states, emails, plans, limits | Yes | Yes | No |
+| Start a tab on one, type into it | As in any tab | As in any tab | No |
+| Add, rename, delete | Yes | No | No |
+| Sign in to a signed-out one | Yes | Yes | No |
+| Cancel a sign-in | Yes | Their own | No |
+| Sign out | Yes | Their own login | No |
+
+**The owner decided on 2026-12-28, after being shown OpenAI's terms,** that
+everyone who may run tabs on a machine may use every instance there, and that
+only the machine's owner adds one. The other rules here are adopted defaults.
+The [Terms of Use](https://openai.com/policies/terms-of-use/), effective
+January 1, 2026, say: "You may not share your account credentials or make your
+account available to anyone else and are responsible for all activities that
+occur under your account." Shared use conflicts with that. **Ask nobody else to
+sign in before the owner has accepted that risk together with them.**
+
+**Logins on one machine are not isolated from each other.** Every tab runs as
+the same OS user with prompts off. The machine's owner, every agent there and
+everyone who may type into a tab there can read, copy and use each stored
+login, Default included. Only a machine or OS user of one's own prevents that.
+
+**The server sees,** in memory only, names, states, who signed in, the number
+of running tabs, ChatGPT email and plan, limits, and during a sign-in OpenAI's
+link and the one-time code, which it sends only to the person who asked. As for
+every tab, it also relays what Codex prints. **It never receives** `auth.json`,
+a token, a password or a second factor. The audit history holds ids, no
+instance name and no ChatGPT email.
+
+**A tab keeps its login** in `PaneConfig.codex_instance`; absent means Default.
+Rebooting the agent, the project or the daemon keeps it. Only a switch to
+another provider clears it.
+
+- **It never falls back to Default.** The tab ends when its instance is signed
+  out or deleted. It does not start on such an instance, nor while the list
+  cannot be read. Its terminal says why. After a new sign-in, reboot the tab's
+  agent: the conversation goes on with the new login. A tab of a deleted
+  instance can only be closed. Its history in APAS stays; Codex's own
+  conversation files are gone.
+- **Environment:** `CODEX_HOME=<root>/<id>/home`,
+  `CODEX_SQLITE_HOME=<root>/<id>/sqlite`, `CODEX_ACCESS_TOKEN` and
+  `CODEX_API_KEY` empty. An `apas` started inside such a tab drops these.
+- `apas run` tasks, native launches, the Codex summarizer and old agent panes
+  always use Default.
+- **Limits belong to a login.** An instance's are read with its own login after
+  a sign-in, then only while a tab runs on it, at most every ten minutes. A
+  project reports the Default limits only for its Codex tabs on Default.
+
+**A sign-in** uses OpenAI's device codes, valid for 15 minutes at most and held
+in memory only: after a daemon or server restart, start it again. **A sign-out**
+stops the instance's tabs in every project, runs Codex's own logout and removes
+`auth.json`. The next daemon finishes one that was interrupted. Codex does not
+say when OpenAI failed to revoke the tokens, so people should also end the
+session in ChatGPT's security settings.
+
+**A login ends by itself** when its person's account is suspended or they have
+no route left to that machine: not its owner, no active cluster membership that
+allows it, and no role in an active project of its owner that is on it.
+
+- That happens at once on a connected machine, otherwise at its first report
+  after it registers again. When a project leaves the machine, it happens at
+  the first report after one hour; reports repeat about every 11 minutes.
+- **Suspending a project signs out the logins of people whose only route was
+  that project.** Reactivating it does not sign them in again. Closing a
+  project, or a machine or project being stopped or offline, ends nothing.
+- If the machine's owner is suspended, the logins stay on its disk, out of
+  APAS's reach. Each person ends theirs at OpenAI.
+
+**Rollout: server, web, CLI.** Daemon, project CLI and viewer negotiate
+`codex_instances_v1` separately. An older one is sent nothing new and has
+Default only. A machine gains the feature at its daemon reboot. **Before the
+first instance is created on a machine, every machine that shares its home or a
+project directory with it must run 26.11.16 or later,** also one that is offline
+now. An older daemon starts these tabs on Default, and its first save drops
+their login from `.apas`. On an NFS home, provision `/var/lib/apas` first.
+
+**Rollback:** close the tabs that use an instance, sign out and delete the
+instances, then roll back CLI, web and server. An older CLI starts such tabs on
+Default and leaves `<root>`, logins included, on the disk to remove by hand.
+Rolling back only web or server keeps the tabs running, but then nobody can
+sign out from APAS, and under an older server no login ends by itself.
+
+**Test:** `cargo build -p apas -p apas-server`, then
+`python3 scripts/test_codex_instances.py`, on Linux with unprivileged user
+namespaces. It runs the real server and daemon on loopback with a stand-in
+`codex`, then searches all they wrote for codes, tokens, names and emails. No
+result on the finished code is recorded here yet. **Not tested:** a real OpenAI
+sign-in, and with it a real logout and real limits; a Mac, for which the code is
+only type-checked; two machines; a real phone; and, outside unit tests, the
+`/var/lib/apas` root, since the script uses a config directory.
+
 ## Loop prompt on Codex, Claude and OpenCode tabs
 
 Codex, Claude (DeepSeek included) and OpenCode terminal tabs have no
@@ -3659,7 +3856,7 @@ in git history as `openspec/changes/add-codex-tab-autopilot`). Design record:
 - **The dialog says what it is before anything is sent:** APAS does not run or
   watch the loop and cannot count rounds, enforce a limit, pause, resume or
   stop it, or tell whether it is still looping; the agent keeps the tab's
-  permissions and spends that machine's login, whoever sent it; it is stopped
+  permissions and spends the tab's login there, whoever sent it; it is stopped
   with Esc in the terminal.
 - **What is sent** (`lib/loopPrompt.ts`): a fixed loop instruction, shown in
   the dialog, then "Round instructions:" and the prompt. The instruction tells
