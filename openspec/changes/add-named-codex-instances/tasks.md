@@ -65,12 +65,12 @@ If a part needs a change in another part's file, ask that part's agent for it.
 
 ## 5. Web: data and components
 
-- [ ] 5.1 `lib/codexInstances.ts`: types and lenient parsing, the capability, the notice text and its version, the list of choices for a machine, the preselected one, and all texts of Decision 8. Accept a link only on `https://auth.openai.com/`
-- [ ] 5.2 `store.ts`: the views by machine, in memory only; `changeCodexInstance(machineId, sessionId, action)`, which returns whether it sent anything; receipts, with "not confirmed" after 25 seconds; `codexInstance` on `AddPaneSpec` and `codex_instance` on `PaneConfig`. Drop a view on `accessible: false`, and all of them on sign-out or an account change. Resend nothing
-- [ ] 5.3 `lib/usageLimitStatus.ts`: a tab with an instance uses that instance's limits, or none
-- [ ] 5.4 `components/codex/CodexSignInFlow.tsx`: the notice, the code, and the results. It continues from the store after a reload or a reconnect
-- [ ] 5.5 `components/codex/CodexInstancePicker.tsx` and `CodexInstancesPanel.tsx`: controls from the flags the server sent, never from a role worked out in the browser. Use `ConfirmDialog` for sign out and delete. Dialog or sheet by `useMobileLayout`. Touch targets of 44 px and fields of 16 px on a phone
-- [ ] 5.6 Tests: each flag hides its control; the code is shown only when the view carries it; the notice comes first and its version is sent; a foreign link is refused; "Not connected to the server. Nothing was sent."; nothing but ids in browser storage
+- [x] 5.1 `lib/codexInstances.ts`: types and lenient parsing, the capability, the notice text and its version, the list of choices for a machine, the preselected one, and all texts of Decision 8. Accept a link only on `https://auth.openai.com/`
+- [x] 5.2 `store.ts`: the views by machine, in memory only; `changeCodexInstance(machineId, sessionId, action)`, which returns whether it sent anything; receipts, with "not confirmed" after 25 seconds; `codexInstance` on `AddPaneSpec` and `codex_instance` on `PaneConfig`. Drop a view on `accessible: false`, and all of them on sign-out or an account change. Resend nothing
+- [x] 5.3 `lib/usageLimitStatus.ts`: a tab with an instance uses that instance's limits, or none
+- [x] 5.4 `components/codex/CodexSignInFlow.tsx`: the notice, the code, and the results. It continues from the store after a reload or a reconnect
+- [x] 5.5 `components/codex/CodexInstancePicker.tsx` and `CodexInstancesPanel.tsx`: controls from the flags the server sent, never from a role worked out in the browser. Use `ConfirmDialog` for sign out and delete. Dialog or sheet by `useMobileLayout`. Touch targets of 44 px and fields of 16 px on a phone
+- [x] 5.6 Tests: each flag hides its control; the code is shown only when the view carries it; the notice comes first and its version is sent; a foreign link is refused; "Not connected to the server. Nothing was sent."; nothing but ids in browser storage
 
 ## 6. Web: placement
 
