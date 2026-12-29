@@ -1284,10 +1284,42 @@ pub(crate) fn codex_rollout_session_id(path: &Path) -> Option<Uuid> {
     read_codex_rollout_meta(path)?.session_id
 }
 
-fn codex_rollout_paths(home: &Path) -> Vec<PathBuf> {
-    let root = home.join(".codex").join("sessions");
+/// One Codex home: the directory a Codex process gets as `CODEX_HOME`, or its
+/// default, holding one login and the conversations of the tabs that use it.
+///
+/// A lookup takes the home of the tab it is for and never tries another. Two
+/// homes can hold conversations from the same directory, and one of them may be
+/// another person's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CodexHome(PathBuf);
+
+impl CodexHome {
+    /// The home of the machine's own Codex login, which every tab without a
+    /// Codex instance uses. A `CODEX_HOME` in this process's environment is
+    /// not followed.
+    pub fn default_login() -> Option<Self> {
+        dirs::home_dir().map(|home| Self(home.join(".codex")))
+    }
+
+    /// The home of a Codex instance.
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.0.join("sessions")
+    }
+
+    /// The control socket of the app-server daemon that serves this home.
+    #[cfg(target_os = "linux")]
+    fn control_socket(&self) -> PathBuf {
+        self.0.join("app-server-control/app-server-control.sock")
+    }
+}
+
+fn codex_rollout_paths(codex_home: &CodexHome) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    let mut stack = vec![root];
+    let mut stack = vec![codex_home.sessions()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -1304,13 +1336,14 @@ fn codex_rollout_paths(home: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-/// Whether a persisted UUID still names a local, user-owned Codex session.
+/// Whether a persisted UUID still names a user-owned Codex session of this
+/// Codex home.
 ///
 /// This is also the legacy discriminator: older APAS versions stored a random
 /// pane UUID in the same field. Only a UUID that appears in a real rollout is
 /// safe to pass to `codex resume <id>`; an unknown UUID must retain the picker.
-pub(crate) fn codex_user_session_exists(home: &Path, session_id: Uuid) -> bool {
-    codex_rollout_paths(home).into_iter().any(|path| {
+pub(crate) fn codex_user_session_exists(codex_home: &CodexHome, session_id: Uuid) -> bool {
+    codex_rollout_paths(codex_home).into_iter().any(|path| {
         read_codex_rollout_meta(&path)
             .is_some_and(|meta| meta.session_id == Some(session_id) && !meta.is_subagent())
     })
@@ -1333,8 +1366,8 @@ pub(crate) fn codex_user_session_exists(home: &Path, session_id: Uuid) -> bool {
 /// messages, a 2.9 GB message store, and a server that exhausted its memory
 /// limit. A newer *user* session still wins, which is the intended behaviour
 /// when someone restarts codex in the same directory.
-pub fn find_codex_rollout(home: &Path, cwd: &Path) -> Option<PathBuf> {
-    select_codex_rollout(codex_rollout_paths(home), cwd)
+pub fn find_codex_rollout(codex_home: &CodexHome, cwd: &Path) -> Option<PathBuf> {
+    select_codex_rollout(codex_rollout_paths(codex_home), cwd)
 }
 
 /// Newest user rollout for `cwd` among a bounded set of candidate files.
@@ -1377,22 +1410,45 @@ fn select_codex_rollout(
 /// session, whose user rollout must not replace this pane's conversation.
 #[cfg(target_os = "linux")]
 pub fn find_codex_rollout_for_process_group(
-    home: &Path,
+    codex_home: &CodexHome,
     cwd: &Path,
     process_group_id: i32,
 ) -> Option<PathBuf> {
-    find_codex_rollout_in_proc(home, cwd, process_group_id, Path::new("/proc"))
+    find_codex_rollout_in_proc(codex_home, cwd, process_group_id, Path::new("/proc"))
 }
 
 #[cfg(target_os = "linux")]
 fn find_codex_rollout_in_proc(
-    home: &Path,
+    codex_home: &CodexHome,
     cwd: &Path,
     process_group_id: i32,
     proc_root: &Path,
 ) -> Option<PathBuf> {
-    let sessions_root = home.join(".codex").join("sessions");
+    let sessions_root = codex_home.sessions();
     let mut candidates = HashSet::new();
+    for pid in codex_processes(process_group_id, proc_root)? {
+        let Ok(fds) = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")) else {
+            continue;
+        };
+        for fd in fds.filter_map(|fd| fd.ok()) {
+            let Ok(path) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            if path.starts_with(&sessions_root)
+                && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+            {
+                candidates.insert(path);
+            }
+        }
+    }
+    select_codex_rollout(candidates, cwd)
+}
+
+/// The processes that are one terminal's Codex: its process group, and the
+/// app-servers that group launched directly. `None` when the process table
+/// cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn codex_processes(process_group_id: i32, proc_root: &Path) -> Option<Vec<u32>> {
     let mut processes = Vec::new();
     let entries = std::fs::read_dir(proc_root).ok()?;
     for entry in entries.filter_map(|entry| entry.ok()) {
@@ -1428,6 +1484,7 @@ fn find_codex_rollout_in_proc(
         .iter()
         .filter_map(|(pid, _, group)| (*group == process_group_id).then_some(*pid))
         .collect();
+    let mut found = Vec::new();
     for (pid, parent, _) in processes {
         let process_dir = proc_root.join(pid.to_string());
         if !group_members.contains(&pid) {
@@ -1452,21 +1509,9 @@ fn find_codex_rollout_in_proc(
                 continue;
             }
         }
-        let Ok(fds) = std::fs::read_dir(process_dir.join("fd")) else {
-            continue;
-        };
-        for fd in fds.filter_map(|fd| fd.ok()) {
-            let Ok(path) = std::fs::read_link(fd.path()) else {
-                continue;
-            };
-            if path.starts_with(&sessions_root)
-                && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
-            {
-                candidates.insert(path);
-            }
-        }
+        found.push(pid);
     }
-    select_codex_rollout(candidates, cwd)
+    Some(found)
 }
 
 /// Provider evidence that must not be mistaken for a completed reply.
@@ -1818,6 +1863,11 @@ pub(crate) mod autopilot_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Default login's home under a test's stand-in for `~`.
+    fn codex_home(home: &Path) -> CodexHome {
+        CodexHome::at(home.join(".codex"))
+    }
 
     fn omp_ask_fixture(text: &str) -> Vec<Value> {
         vec![
@@ -2671,7 +2721,7 @@ mod tests {
         )
         .unwrap();
 
-        let found = find_codex_rollout(home.path(), Path::new("/wanted"));
+        let found = find_codex_rollout(&codex_home(home.path()), Path::new("/wanted"));
         assert_eq!(
             found
                 .as_ref()
@@ -2679,7 +2729,7 @@ mod tests {
                 .and_then(|n| n.to_str()),
             Some("rollout-b.jsonl")
         );
-        assert!(find_codex_rollout(home.path(), Path::new("/nothing-here")).is_none());
+        assert!(find_codex_rollout(&codex_home(home.path()), Path::new("/nothing-here")).is_none());
     }
 
     #[test]
@@ -2698,8 +2748,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(codex_rollout_session_id(&rollout), Some(actual));
-        assert!(codex_user_session_exists(home.path(), actual));
-        assert!(!codex_user_session_exists(home.path(), Uuid::new_v4()));
+        assert!(codex_user_session_exists(&codex_home(home.path()), actual));
+        assert!(!codex_user_session_exists(
+            &codex_home(home.path()),
+            Uuid::new_v4()
+        ));
     }
 
     #[test]
@@ -2716,7 +2769,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!codex_user_session_exists(home.path(), subagent));
+        assert!(!codex_user_session_exists(
+            &codex_home(home.path()),
+            subagent
+        ));
 
         let modern_subagent = Uuid::parse_str("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff").unwrap();
         std::fs::write(
@@ -2727,7 +2783,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!codex_user_session_exists(home.path(), modern_subagent));
+        assert!(!codex_user_session_exists(
+            &codex_home(home.path()),
+            modern_subagent
+        ));
     }
 
     /// Write a rollout header; `source` of `None` mimics a codex old enough to
@@ -2784,7 +2843,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            find_codex_rollout(home.path(), Path::new("/repo"))
+            find_codex_rollout(&codex_home(home.path()), Path::new("/repo"))
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str()),
@@ -2815,14 +2874,14 @@ mod tests {
             Some("user"),
         );
 
-        let first = find_codex_rollout(home.path(), Path::new("/repo"));
+        let first = find_codex_rollout(&codex_home(home.path()), Path::new("/repo"));
         // Touch the older file, exactly as a concurrent append would.
         std::fs::write(
             sessions.join("rollout-old.jsonl"),
             std::fs::read(sessions.join("rollout-old.jsonl")).unwrap(),
         )
         .unwrap();
-        let second = find_codex_rollout(home.path(), Path::new("/repo"));
+        let second = find_codex_rollout(&codex_home(home.path()), Path::new("/repo"));
 
         assert_eq!(
             first, second,
@@ -2853,7 +2912,7 @@ mod tests {
             None,
         );
 
-        assert!(find_codex_rollout(home.path(), Path::new("/repo")).is_some());
+        assert!(find_codex_rollout(&codex_home(home.path()), Path::new("/repo")).is_some());
     }
 
     #[cfg(target_os = "linux")]
@@ -2890,9 +2949,11 @@ mod tests {
         // open too, so process ownership alone is not sufficient.
         let modern_subagent =
             std::fs::File::open(sessions.join("rollout-owned-modern-subagent.jsonl")).unwrap();
-        let found = find_codex_rollout_for_process_group(home.path(), Path::new("/repo"), unsafe {
-            libc::getpgrp()
-        });
+        let found = find_codex_rollout_for_process_group(
+            &codex_home(home.path()),
+            Path::new("/repo"),
+            unsafe { libc::getpgrp() },
+        );
         drop(owned);
         drop(modern_subagent);
 
@@ -2987,17 +3048,30 @@ mod tests {
         fake_codex_process(&proc_root, 103, 100, 103, b"/bin/codex\0exec\0", &[nested]);
 
         assert_eq!(
-            find_codex_rollout_in_proc(home.path(), Path::new("/repo"), 100, &proc_root),
+            find_codex_rollout_in_proc(
+                &codex_home(home.path()),
+                Path::new("/repo"),
+                100,
+                &proc_root
+            ),
             Some(owned.clone())
         );
         assert_eq!(
-            find_codex_rollout_in_proc(home.path(), Path::new("/repo"), 200, &proc_root),
+            find_codex_rollout_in_proc(
+                &codex_home(home.path()),
+                Path::new("/repo"),
+                200,
+                &proc_root
+            ),
             Some(sibling)
         );
-        assert!(
-            find_codex_rollout_in_proc(home.path(), Path::new("/different"), 100, &proc_root)
-                .is_none()
-        );
+        assert!(find_codex_rollout_in_proc(
+            &codex_home(home.path()),
+            Path::new("/different"),
+            100,
+            &proc_root
+        )
+        .is_none());
 
         // The local executable cache renames native Codex. Only the exact
         // parent executable qualifies; an arbitrary app-server child does not.
@@ -3009,18 +3083,33 @@ mod tests {
         std::os::unix::fs::symlink("/cache/bin-hash", proc_root.join("100/exe")).unwrap();
         std::os::unix::fs::symlink("/cache/bin-hash", proc_root.join("101/exe")).unwrap();
         assert_eq!(
-            find_codex_rollout_in_proc(home.path(), Path::new("/repo"), 100, &proc_root),
+            find_codex_rollout_in_proc(
+                &codex_home(home.path()),
+                Path::new("/repo"),
+                100,
+                &proc_root
+            ),
             Some(owned)
         );
         std::fs::remove_file(proc_root.join("101/exe")).unwrap();
         std::os::unix::fs::symlink("/other/app-server", proc_root.join("101/exe")).unwrap();
-        assert!(
-            find_codex_rollout_in_proc(home.path(), Path::new("/repo"), 100, &proc_root).is_none()
-        );
+        assert!(find_codex_rollout_in_proc(
+            &codex_home(home.path()),
+            Path::new("/repo"),
+            100,
+            &proc_root
+        )
+        .is_none());
 
         std::fs::remove_dir_all(proc_root.join("101")).unwrap();
         assert!(
-            find_codex_rollout_in_proc(home.path(), Path::new("/repo"), 100, &proc_root).is_none(),
+            find_codex_rollout_in_proc(
+                &codex_home(home.path()),
+                Path::new("/repo"),
+                100,
+                &proc_root
+            )
+            .is_none(),
             "never fall back to a sibling or tool's session when the app-server disappears"
         );
     }

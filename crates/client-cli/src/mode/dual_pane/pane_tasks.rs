@@ -420,7 +420,9 @@ impl Reports {
 /// Resolve ownership again just before writing to the terminal.
 #[cfg(target_os = "linux")]
 fn verify_codex_source(cwd: &Path, runtime: &TerminalRuntimeHandle, path: &Path) -> Result<()> {
-    let home = dirs::home_dir().context("No home directory for Codex transcript lookup")?;
+    // A task's tab never runs on a Codex instance.
+    let home = crate::transcript::CodexHome::default_login()
+        .context("No home directory for Codex transcript lookup")?;
     let group = runtime
         .process_group_id()
         .context("The task has no provider process group")?;

@@ -7,7 +7,7 @@ Read `design.md` first. Decision numbers below refer to it. Texts in quotes ther
 | 1 Contract | `crates/shared/**`, `packages/protocol/**`, the skeleton of `crates/client-cli/src/codex_instances/mod.rs`, compile fixes elsewhere | nothing |
 | 2 Server | `crates/server/**` | 1 |
 | 3 CLI: instances | `crates/client-cli/src/codex_instances/**`, `usage.rs`, `host_storage.rs`, `app_host.rs`, `mode/daemon.rs`, `main.rs` | 1 |
-| 4 CLI: tabs | `crates/client-cli/src/mode/dual_pane.rs`, `mode/dual_pane/**`, `terminal_pane.rs`, `pane_host.rs`, `transcript.rs`, `transcript/**` | 1 (uses the skeleton until 3 lands) |
+| 4 CLI: tabs | `crates/client-cli/src/mode/dual_pane.rs`, `mode/dual_pane/**`, `terminal_pane.rs`, `pane_host.rs`, `transcript.rs`, `transcript/**`, `tui/app.rs` (one field of `AddTabWithConfig`) | 1 (uses the skeleton until 3 lands) |
 | 5 Web: data and components | `packages/web/src/lib/store.ts`, `lib/codexInstances.ts`, `lib/usageLimitStatus.ts`, `components/codex/**` | 1 |
 | 6 Web: placement | `components/tabs/TabBar.tsx`, `components/tabs/TabbedView.tsx`, `components/mobile/MobileSessionActivity.tsx`, `components/cluster/MachinesView.tsx`, their tests | 5 |
 | 7 Smoke | a new `scripts/test_codex_instances.py` and its stand-in `codex` | 2, 3, 4, 6 |
@@ -52,15 +52,15 @@ If a part needs a change in another part's file, ask that part's agent for it.
 
 ## 4. CLI: tabs on an instance
 
-- [ ] 4.1 `transcript::CodexHome`, and every function in the table of Decision 3 taking it instead of the user's home. No change of behaviour for Default. Existing tests keep their meaning
-- [ ] 4.2 `PaneMeta.codex_instance`, restored from and saved to `.apas`, reported in the pane roster, kept on reboot, cleared on a provider switch
-- [ ] 4.3 `build_pane_env_overrides` takes the tab's paths and sets the variables of Decision 2. `spawn_terminal_pane` calls `begin_launch` first and keeps the `TabLease` with the terminal's handle. An adopted pane host takes one too. All callers go through it: add, restore, reboot, provider switch
-- [ ] 4.4 `terminal_args_for` finds the Codex home in the `env` it is given, for the direct terminal and the pane host
-- [ ] 4.5 The transcript watcher groups Codex tabs by home. One slow or failing home does not hold up the others
-- [ ] 4.6 `active_usage_providers` counts only Codex tabs without an instance
-- [ ] 4.7 Subscribe to `InstanceEvent`: end the matching terminals, record the status through `launch_status`, report them as exited. At project start, leave tabs with an unusable instance out of the pane hosts to keep, and report them with the status
-- [ ] 4.8 Advertise the capability in `cli_capabilities`, only for a capable project instance
-- [ ] 4.9 Tests: the environment for both kinds of tab, with `CODEX_ACCESS_TOKEN` set in the daemon; no start and no fallback when signed out, deleted or from another machine; resume only from the tab's own home; two homes with the same working directory; a sign-out during a launch; another machine's tab keeping the field when this machine saves `.apas`
+- [x] 4.1 `transcript::CodexHome`, and every function in the table of Decision 3 taking it instead of the user's home. No change of behaviour for Default. Existing tests keep their meaning
+- [x] 4.2 `PaneMeta.codex_instance`, restored from and saved to `.apas`, reported in the pane roster, kept on reboot, cleared on a provider switch
+- [x] 4.3 `build_pane_env_overrides` takes the tab's paths and sets the variables of Decision 2. `spawn_terminal_pane` calls `begin_launch` first and keeps the `TabLease` with the terminal's handle. An adopted pane host takes one too. All callers go through it: add, restore, reboot, provider switch
+- [x] 4.4 `terminal_args_for` finds the Codex home in the `env` it is given, for the direct terminal and the pane host
+- [x] 4.5 The transcript watcher groups Codex tabs by home. One slow or failing home does not hold up the others
+- [x] 4.6 `active_usage_providers` counts only Codex tabs without an instance
+- [x] 4.7 Subscribe to `InstanceEvent`: end the matching terminals, record the status through `launch_status`, report them as exited. At project start, leave tabs with an unusable instance out of the pane hosts to keep, and report them with the status
+- [x] 4.8 Advertise the capability in `cli_capabilities`, only for a capable project instance
+- [x] 4.9 Tests: the environment for both kinds of tab, with `CODEX_ACCESS_TOKEN` set in the daemon; no start and no fallback when signed out, deleted or from another machine; resume only from the tab's own home; two homes with the same working directory; a sign-out during a launch; another machine's tab keeping the field when this machine saves `.apas`
 - [ ] 4.10 Run `scripts/macos-check/check.sh` on the result of parts 3 and 4
 
 ## 5. Web: data and components

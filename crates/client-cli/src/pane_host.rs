@@ -53,6 +53,11 @@ pub struct RuntimeDescriptor {
     pub socket_path: PathBuf,
     pub credential_path: PathBuf,
     pub created_at_unix_ms: u64,
+    /// The Codex instance whose login this host's process runs on, so that a
+    /// tab adopts only a process on its own login. Absent on the Default login
+    /// and for every other provider, as in a descriptor from before instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -644,6 +649,7 @@ pub fn persistent_hosting_available() -> bool {
 pub fn launch_host(
     project_id: Uuid,
     pane_id: u32,
+    codex_instance: Option<&str>,
 ) -> Result<(RuntimeDescriptor, String, RuntimePaths)> {
     if !persistent_hosting_available() {
         bail!("persistent pane hosting prerequisites are unavailable");
@@ -670,6 +676,7 @@ pub fn launch_host(
         socket_path: paths.socket.clone(),
         credential_path: paths.credential.clone(),
         created_at_unix_ms: now_unix_ms(),
+        codex_instance: codex_instance.map(ToString::to_string),
     };
     write_descriptor(&paths.descriptor, &descriptor)?;
 
@@ -779,6 +786,44 @@ pub fn descriptor_for_pane(
     Ok(list_project_descriptors(project_id)?
         .into_iter()
         .find(|(_, descriptor)| descriptor.pane_id == pane_id))
+}
+
+/// End this pane's hosts whose process runs on another Codex login than
+/// `codex_instance` (`None` is the Default login). An error means one may
+/// still run.
+pub fn end_hosts_on_another_login(
+    project_id: Uuid,
+    pane_id: u32,
+    codex_instance: Option<&str>,
+) -> Result<usize> {
+    end_hosts_where(project_id, pane_id, |host| {
+        host.codex_instance.as_deref() != codex_instance
+    })
+}
+
+/// End every host of a pane that may not run.
+pub fn end_pane_hosts(project_id: Uuid, pane_id: u32) -> Result<usize> {
+    end_hosts_where(project_id, pane_id, |_| true)
+}
+
+fn end_hosts_where(
+    project_id: Uuid,
+    pane_id: u32,
+    ends: impl Fn(&RuntimeDescriptor) -> bool,
+) -> Result<usize> {
+    let mut ended = 0;
+    for (_, descriptor) in list_project_descriptors(project_id)? {
+        if descriptor.pane_id == pane_id && ends(&descriptor) {
+            tracing::warn!(
+                pane_id,
+                runtime_id = %descriptor.runtime_id,
+                "ending a pane host that this pane may not adopt"
+            );
+            terminate_tmux_host(&descriptor)?;
+            ended += 1;
+        }
+    }
+    Ok(ended)
 }
 
 pub fn terminate_tmux_host(descriptor: &RuntimeDescriptor) -> Result<()> {
@@ -929,6 +974,7 @@ impl HostedProcess {
             resume,
             initial_prompt,
             settings.as_deref(),
+            env,
         ) {
             command.arg(arg);
         }
@@ -1597,6 +1643,7 @@ mod tests {
             socket_path: runtime_dir.join("c.sock"),
             credential_path,
             created_at_unix_ms: now_unix_ms(),
+            codex_instance: None,
         };
         write_descriptor(&runtime_dir.join("runtime.json"), &descriptor).unwrap();
         (runtime_dir, descriptor, credential)
@@ -1703,6 +1750,7 @@ mod tests {
             socket_path: dir.join("c.sock"),
             credential_path: secret,
             created_at_unix_ms: 1,
+            codex_instance: None,
         };
         let encoded = serde_json::to_string(&descriptor).unwrap();
         assert!(!encoded.contains("super-secret"));
@@ -1723,6 +1771,7 @@ mod tests {
             socket_path: PathBuf::from("c.sock"),
             credential_path: PathBuf::from("credential"),
             created_at_unix_ms: 1,
+            codex_instance: None,
         };
         assert!(validate_identity(
             &descriptor,
@@ -1972,6 +2021,7 @@ mod tests {
             socket_path: paths.socket.clone(),
             credential_path: paths.credential.clone(),
             created_at_unix_ms: now_unix_ms(),
+            codex_instance: None,
         };
         write_descriptor(&paths.descriptor, &descriptor).unwrap();
 
@@ -2014,6 +2064,7 @@ mod tests {
             controller_generation: 1,
             owner_uid: unsafe { libc::getuid() },
             created_at_unix_ms: 0,
+            codex_instance: None,
             session_name: format!("ph_{pane_id}_test"),
             socket_path: paths.socket.clone(),
             credential_path: paths.credential.clone(),
@@ -2045,6 +2096,79 @@ mod tests {
             !project_dir.exists(),
             "empty project directory should be pruned"
         );
+
+        match prev {
+            Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+
+    /// Adopting a host keeps the login its process started with, so a pane may
+    /// adopt only a host on its own. A host on the Default login, and one from
+    /// before instances, are the same file and are adopted as before.
+    #[test]
+    fn a_pane_adopts_only_a_host_on_its_own_codex_login() {
+        let _env = crate::project::test_support::env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", root.path());
+
+        let project = Uuid::new_v4();
+        // The session names belong to no tmux server, so nothing real is
+        // signalled.
+        let host = |pane_id: u32, codex_instance: Option<&str>| {
+            let runtime_id = Uuid::new_v4();
+            let paths = runtime_paths(project, pane_id, runtime_id).unwrap();
+            let descriptor = RuntimeDescriptor {
+                protocol_version: HOST_PROTOCOL_VERSION,
+                project_id: project,
+                pane_id,
+                runtime_id,
+                instance_id: Uuid::new_v4(),
+                controller_id: None,
+                controller_generation: 1,
+                owner_uid: unsafe { libc::getuid() },
+                created_at_unix_ms: 0,
+                codex_instance: codex_instance.map(ToString::to_string),
+                session_name: format!("ph_{pane_id}_login_test"),
+                socket_path: paths.socket.clone(),
+                credential_path: paths.credential.clone(),
+            };
+            write_descriptor(&paths.descriptor, &descriptor).unwrap();
+            paths
+        };
+        let login_of = |pane_id| {
+            descriptor_for_pane(project, pane_id)
+                .unwrap()
+                .map(|(_, host)| host.codex_instance)
+        };
+        let (one, two) = ("0123456789ab", "ba9876543210");
+
+        // The Default login: nothing in the file, and nothing ended.
+        let on_default = host(1, None);
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&on_default.descriptor).unwrap()).unwrap();
+        assert!(written.get("codex_instance").is_none());
+        assert_eq!(end_hosts_on_another_login(project, 1, None).unwrap(), 0);
+        assert_eq!(login_of(1), Some(None));
+
+        host(2, Some(one));
+        assert_eq!(
+            end_hosts_on_another_login(project, 2, Some(one)).unwrap(),
+            0
+        );
+        assert_eq!(login_of(2), Some(Some(one.to_string())));
+
+        // Every other combination, and only that pane's host.
+        for (running, wanted) in [(None, Some(one)), (Some(one), None), (Some(one), Some(two))] {
+            host(3, running);
+            assert_eq!(end_hosts_on_another_login(project, 3, wanted).unwrap(), 1);
+            assert_eq!(login_of(3), None, "{running:?} for {wanted:?}");
+        }
+        host(3, Some(one));
+        assert_eq!(end_pane_hosts(project, 3).unwrap(), 1);
+        assert_eq!(login_of(3), None);
+        assert!(login_of(1).is_some() && login_of(2).is_some());
 
         match prev {
             Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
@@ -2119,6 +2243,7 @@ mod tests {
             socket_path: runtime_dir.join("c.sock"),
             credential_path,
             created_at_unix_ms: now_unix_ms(),
+            codex_instance: None,
         };
         write_descriptor(&descriptor_path, &descriptor).unwrap();
         let host_dir = runtime_dir.clone();
@@ -2318,6 +2443,7 @@ mod tests {
                 controller_generation: 1,
                 owner_uid: unsafe { libc::getuid() },
                 created_at_unix_ms: 0,
+                codex_instance: None,
                 session_name: format!("ph_{pane_id}_test"),
                 socket_path: pane_dir.join("c.sock"),
                 credential_path: pane_dir.join("credential"),
