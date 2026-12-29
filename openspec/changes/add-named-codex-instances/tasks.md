@@ -61,7 +61,7 @@ If a part needs a change in another part's file, ask that part's agent for it.
 - [x] 4.7 Subscribe to `InstanceEvent`: end the matching terminals, record the status through `launch_status`, report them as exited. At project start, leave tabs with an unusable instance out of the pane hosts to keep, and report them with the status
 - [x] 4.8 Advertise the capability in `cli_capabilities`, only for a capable project instance
 - [x] 4.9 Tests: the environment for both kinds of tab, with `CODEX_ACCESS_TOKEN` set in the daemon; no start and no fallback when signed out, deleted or from another machine; resume only from the tab's own home; two homes with the same working directory; a sign-out during a launch; another machine's tab keeping the field when this machine saves `.apas`
-- [ ] 4.10 Run `scripts/macos-check/check.sh` on the result of parts 3 and 4
+- [x] 4.10 Run `scripts/macos-check/check.sh` on the result of parts 3 and 4
 
 ## 5. Web: data and components
 
