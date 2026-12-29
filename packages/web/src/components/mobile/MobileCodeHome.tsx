@@ -13,12 +13,13 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type {
-  MachineProviderStatus,
-  MachineWithProjects,
-  SessionInfo,
-  SessionPaneSummary,
-  UsageLimitsByProvider,
+import {
+  useStore,
+  type MachineProviderStatus,
+  type MachineWithProjects,
+  type SessionInfo,
+  type SessionPaneSummary,
+  type UsageLimitsByProvider,
 } from "@/lib/store";
 import { installedProvidersSummary, parseMachineProviders } from "@/lib/machineChoice";
 import { writeSelectedPane } from "@/lib/mobileSelectedPane";
@@ -307,6 +308,9 @@ export function MobileCodeHome({
   forgottenProjects = NO_FORGOTTEN_PROJECTS,
   usageLimits = EMPTY_USAGE_LIMITS,
 }: MobileCodeHomeProps) {
+  // A tab on a named Codex login has that login's limits, which come with its
+  // machine's view and not with the session's.
+  const codexInstances = useStore((state) => state.codexInstances);
   const [remoteSessions, setRemoteSessions] = useState<MobileSessionSummary[] | null>(null);
   // The forget counts when the snapshot above was asked for. A project
   // forgotten since then is not in it any more, whatever it says.
@@ -530,11 +534,12 @@ export function MobileCodeHome({
               pane,
               usageLimits,
               availabilityNow,
+              codexInstances,
             ),
             autopilot: autopilotListStatus(pane.autopilot),
           })),
       ),
-    [availabilityNow, registeredInventory, sessions, usageLimits],
+    [availabilityNow, codexInstances, registeredInventory, sessions, usageLimits],
   );
   const pendingPanes = useMemo(
     () => waitingPanes.filter((entry) => entry.awaitingAnswer),
@@ -576,12 +581,13 @@ export function MobileCodeHome({
               pane,
               usageLimits,
               availabilityNow,
+              codexInstances,
             ) !== null
           )
         )
         .map((session) => session.id),
     ),
-    [availabilityNow, sessions, usageLimits],
+    [availabilityNow, codexInstances, sessions, usageLimits],
   );
   const renderWaitingPane = ({
     session,

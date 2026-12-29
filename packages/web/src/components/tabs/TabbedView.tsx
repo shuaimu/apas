@@ -47,6 +47,8 @@ import { AutopilotControl } from "./AutopilotControl";
 import { LoopPromptControl } from "./LoopPromptControl";
 import { LOOP_PROMPT_OFFLINE_TEXT, paneCanHaveLoopPrompt } from "@/lib/loopPrompt";
 import { AutopilotRequestNotices, AutopilotStatusLine } from "./AutopilotStatus";
+import { CodexTabLoginNotice, useCodexTabExits, useCodexTabLoginName } from "./CodexTabLogin";
+import { tabUsageLimits } from "@/lib/usageLimitStatus";
 import {
   buildProjectOpenModel,
   NOTHING_SENT_TEXT,
@@ -877,6 +879,8 @@ export function TabbedView({
     isolatedWorktree?: boolean,
     kind: PaneKind = "terminal",
     machine?: MachineChoice,
+    /** The named Codex login chosen in the menu; absent means Default. */
+    codexInstance?: string,
   ) => {
     const isDeepseek = provider === "deepseek" || (provider === "claude" && isDeepseekModel(model));
     const deepseekModel = canonicalDeepseekModel(model);
@@ -913,7 +917,7 @@ export function TabbedView({
             instanceName: cloneInstanceName(gitRemote),
             cloneUrl: currentSession?.gitRemoteUrl,
           },
-          { provider, mode: "interactive", label, model, isolatedWorktree, managed: false, kind },
+          { provider, mode: "interactive", label, model, isolatedWorktree, managed: false, kind, codexInstance },
         );
       }
     } else if (!target && machineChoices.showChoice) {
@@ -921,7 +925,7 @@ export function TabbedView({
     } else {
       result = addPane(
         provider, "interactive", label, undefined, model, isolatedWorktree, undefined, false, kind,
-        target?.machineId,
+        target?.machineId, codexInstance,
       );
     }
     if (result.success) {
@@ -1052,13 +1056,17 @@ export function TabbedView({
   // Use a targeted selector to avoid re-renders when unrelated usage limits change
   const currentUsageLimits = useStore(
     useCallback(
-      (s) => {
-        if (!cliClientId || !activeUsageProvider) return null;
-        return s.usageLimits.get(cliClientId)?.[activeUsageProvider] ?? null;
-      },
-      [cliClientId, activeUsageProvider],
+      (s) => tabUsageLimits(
+        activeConfig,
+        activeUsageProvider,
+        cliClientId ? s.usageLimits.get(cliClientId) : undefined,
+        s.codexInstances,
+      ) ?? null,
+      [activeConfig, activeUsageProvider, cliClientId],
     ),
   );
+  const activeCodexLoginName = useCodexTabLoginName(activeConfig);
+  const codexTabExits = useCodexTabExits(effectiveTabs);
 
   const usageLabel = useMemo(() => {
     if (!activeUsageProvider) return "Usage";
@@ -1203,6 +1211,14 @@ export function TabbedView({
   // The selected tab's machine is not running the project, or this viewer
   // may not use it: its controls stay visible, disabled, with the reason.
   const paneControlsDisabled = Boolean(activeRefusal);
+  const rebootActiveTab = () => requestConfirmedPaneReboot(
+    activeTabId,
+    (message) => typeof window === "undefined" || window.confirm(message),
+    rebootPane,
+    rebootAgentAutopilotNote(
+      (activeTabId != null ? autopilotStatuses.get(activeTabId) : undefined) ?? null,
+    ),
+  );
   // The selected tab, when autopilot applies to it: an interactive OMP
   // terminal tab, on a server that has autopilot.
   const activeAutopilotTab = autopilotNegotiated
@@ -1496,6 +1512,13 @@ export function TabbedView({
           />
         )}
 
+        {activeCodexLoginName && (
+          <div className="ml-1 min-w-0 max-w-48" title={`This tab runs on the Codex login "${activeCodexLoginName}".`}>
+            <div className="mb-0.5 text-[10px] uppercase tracking-wide text-gray-400 dark:text-gray-500">Codex login</div>
+            <div className="truncate text-xs text-gray-700 dark:text-gray-200">{activeCodexLoginName}</div>
+          </div>
+        )}
+
         {activeUsageProvider && currentUsageLimits && (
           <div className="ml-1">
             <div className="text-[10px] uppercase tracking-wide text-gray-400 dark:text-gray-500 mb-0.5">
@@ -1525,16 +1548,7 @@ export function TabbedView({
         )}
         {!activeIsBot && !activeIsUnsupported && shouldShowPaneRebootButton(activeTabId) && (
           <button
-            onClick={() => {
-              requestConfirmedPaneReboot(
-                activeTabId,
-                (message) => typeof window === "undefined" || window.confirm(message),
-                rebootPane,
-                rebootAgentAutopilotNote(
-                  (activeTabId != null ? autopilotStatuses.get(activeTabId) : undefined) ?? null,
-                ),
-              );
-            }}
+            onClick={rebootActiveTab}
             disabled={paneControlsDisabled}
             className="inline-flex items-center px-2.5 py-1 text-xs font-medium rounded transition-colors bg-rose-600 hover:bg-rose-700 text-white disabled:cursor-not-allowed disabled:opacity-50"
             title={activeRefusal ?? "Reboot just this pane's agent — kills the running process and respawns with --resume on the same session so prior context is preserved. Use when a pane is wedged and you don't want to recycle the entire CLI."}
@@ -1564,6 +1578,19 @@ export function TabbedView({
             </button>
           )}
         </div>
+      )}
+      {activeConfig?.provider === "codex" && activeConfig.codex_instance && (
+        <CodexTabLoginNotice
+          key={`${sessionId}:${activeConfig.pane_id}`}
+          pane={activeConfig}
+          sessionId={sessionId}
+          hostname={activeTabHost?.hostname ?? activeConfig.hostname ?? "its machine"}
+          exitStatus={codexTabExits[activeConfig.pane_id]}
+          // The machine must run the project before the login matters.
+          hidden={Boolean(activeRefusal)}
+          onReboot={rebootActiveTab}
+          rebootDisabledReason={activeRefusal}
+        />
       )}
 
       <div className="flex flex-1 min-h-0 min-w-0">

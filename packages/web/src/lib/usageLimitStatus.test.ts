@@ -145,13 +145,19 @@ describe("the limits of a tab on a named Codex instance", () => {
     expect(paneUsageLimit(session, codexPane(), defaultLimited, NOW, machines({ sevenDay: { utilization: 0.2 } }))).toMatchObject({ window: "weekly" });
   });
 
-  it("are unknown without a view of the machine, and never Default's", () => {
-    const named = codexPane({
+  it("come from the session list without a view of the machine, and never from Default", () => {
+    const session = { cliClientId: "cli-1" };
+    const limited = codexPane({
       codex_instance: INSTANCE,
-      // The server works this out from the Default login.
+      // The server fills this in from the instance's own report.
       usage_limited: { window: "weekly", resets_at: "2026-08-23T13:00:00Z" },
     });
-    const session = { cliClientId: "cli-1" };
+    expect(paneUsageLimit(session, limited, defaultFree, NOW)).toMatchObject({ window: "weekly" });
+    expect(paneUsageLimit(session, limited, defaultFree, NOW, { [MACHINE]: { accessible: false } })).toMatchObject({ window: "weekly" });
+    // What the machine has reported since is newer.
+    expect(paneUsageLimit(session, limited, defaultFree, NOW, machines({ sevenDay: { utilization: 0.2 } }))).toBeNull();
+
+    const named = codexPane({ codex_instance: INSTANCE });
     expect(paneUsageLimit(session, named, defaultLimited, NOW)).toBeNull();
     expect(paneUsageLimit(session, named, defaultLimited, NOW, { [MACHINE]: { accessible: false } })).toBeNull();
     expect(paneUsageLimit(session, named, defaultLimited, NOW, { other: machines({ usageLimited: LIMITED })[MACHINE] })).toBeNull();

@@ -206,8 +206,8 @@ export interface SessionPaneSummary {
   machine_id?: string | null;
   /** See `PaneConfig.hostname`. */
   hostname?: string | null;
-  /** See `PaneConfig.codex_instance`. The server's session list does not say
-   *  it; it is filled in here for a session whose roster this page holds. */
+  /** See `PaneConfig.codex_instance`. `usage_limited` of a tab that has one is
+   *  that instance's own limit. */
   codex_instance?: string | null;
   is_working?: boolean;
   awaiting_answer?: boolean;
@@ -1936,29 +1936,6 @@ function applyCodexInstanceReceipt(data: Record<string, unknown>, set: StoreSet,
   set((state) => state.codexInstanceRequests[requestId]
     ? { codexInstanceRequests: { ...state.codexInstanceRequests, [requestId]: settled } }
     : {});
-}
-
-/**
- * The session list does not say which Codex instance a tab runs on, and
- * without it a tab on a named instance would be shown the limits of the
- * machine's Default login. Fill it in from the roster, for a session whose
- * roster this page holds.
- */
-function withRosterCodexInstances(
-  state: Pick<AppState, "sessionId" | "paneConfigs" | "paneListReceived" | "sessionCache">,
-  sessionId: string,
-  panes: SessionPaneSummary[] | undefined,
-): SessionPaneSummary[] | undefined {
-  if (!panes?.some((pane) => pane.provider === "codex" && pane.codex_instance === undefined)) return panes;
-  const roster = state.sessionId === sessionId && state.paneListReceived
-    ? state.paneConfigs
-    : state.sessionCache.get(sessionId)?.paneConfigs;
-  if (!roster?.some((pane) => pane.codex_instance)) return panes;
-  return panes.map((pane) => {
-    if (pane.provider !== "codex" || pane.codex_instance !== undefined) return pane;
-    const listed = roster.find((candidate) => candidate.pane_id === pane.pane_id && candidate.provider === "codex");
-    return listed?.codex_instance ? { ...pane, codex_instance: listed.codex_instance } : pane;
-  });
 }
 
 /** Where this browser tab keeps its launches across a reload. Per tab, like
@@ -6815,9 +6792,6 @@ export function handleServerMessage(
       }));
 
       set((state) => {
-        for (const session of parsedSessions) {
-          session.panes = withRosterCodexInstances(state, session.id, session.panes);
-        }
         const workingPanesBySession = new Map(state.workingPanesBySession);
         for (const session of parsedSessions) {
           if (session.panes) {

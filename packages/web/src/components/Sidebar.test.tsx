@@ -705,6 +705,77 @@ describe("Sidebar project list", () => {
     expect(idleRow.compareDocumentPosition(limitedRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("limits a tab on a named Codex login by that login, not by the machine's own", () => {
+    const machineId = "50000000-0000-4000-8000-000000000002";
+    const onLogin = (paneId: number, label: string, codexInstance?: string) => ({
+      pane_id: paneId, label, kind: "terminal" as const, provider: "codex" as const, is_working: false,
+      machine_id: machineId, codex_instance: codexInstance,
+    });
+    seedSidebarState({
+      sessions: [makeSession({
+        id: "session-a",
+        cliClientId: "cli-a",
+        workingDir: "/repo/mako",
+        hostname: "zoo-005",
+        isActive: true,
+        panes: [onLogin(1, "On Default"), onLogin(2, "On Team login", "0a1b2c3d4e5f"), onLogin(3, "On Spare", "1b2c3d4e5f6a")],
+      })],
+      // The machine's own login is limited.
+      usageLimits: new Map([["cli-a", {
+        codex: { sevenDay: { utilization: 1 }, usageLimited: { window: "weekly", resetsAt: "2099-08-23T13:00:00Z" } },
+      }]]),
+    });
+    const named = {
+      state: "signed_in" as const, signedInByMe: true, runningTabs: 1,
+      canSignIn: false, canCancel: false, canSignOut: true, canRename: true, canDelete: true,
+    };
+    act(() => useStore.setState({
+      codexInstances: {
+        [machineId]: {
+          accessible: true, online: true, supported: true, isOwner: true, canAdd: true, revision: 1,
+          instances: [
+            { ...named, instanceId: "0a1b2c3d4e5f", name: "Team login", limits: { sevenDay: { utilization: 0.1 } } },
+            {
+              ...named, instanceId: "1b2c3d4e5f6a", name: "Spare",
+              limits: { sevenDay: { utilization: 1 }, usageLimited: { window: "weekly", resetsAt: "2099-08-23T13:00:00Z" } },
+            },
+          ],
+        },
+      },
+    }));
+
+    render(<Sidebar />);
+    fireEvent.click(screen.getByRole("button", { name: "Idle sessions" }));
+    const row = (label: string) => screen.getByRole("button", { name: `Open ${label} in mako` }).textContent;
+    expect(row("On Default")).toContain("Weekly usage limited");
+    expect(row("On Spare")).toContain("Weekly usage limited");
+    expect(row("On Team login")).not.toContain("usage limited");
+  });
+
+  it("takes a named Codex login's limit from the session list as the server sends it", () => {
+    // The panes of the protocol's server-sessions-codex-instance.json, with a
+    // later reset. The machine's own login is free, and no view has come.
+    const machineId = "50000000-0000-4000-8000-000000000001";
+    const summary = { kind: "terminal" as const, provider: "codex" as const, is_working: false, awaiting_answer: false, machine_id: machineId, hostname: "zoo-005" };
+    seedSidebarState({
+      sessions: [makeSession({
+        id: "session-a", cliClientId: "cli-a", workingDir: "/repo/mako", hostname: "zoo-005", isActive: true,
+        panes: [
+          { ...summary, pane_id: 3, label: "On Default" },
+          { ...summary, pane_id: 4, label: "On Team login", usage_limited: { window: "weekly", resets_at: "2099-01-03T09:00:00Z" }, codex_instance: "0a1b2c3d4e5f" },
+        ],
+      })],
+      usageLimits: new Map([["cli-a", { codex: { sevenDay: { utilization: 0.1 } } }]]),
+    });
+    act(() => useStore.setState({ codexInstances: {} }));
+
+    render(<Sidebar />);
+    fireEvent.click(screen.getByRole("button", { name: "Idle sessions" }));
+    const row = (label: string) => screen.getByRole("button", { name: `Open ${label} in mako` }).textContent;
+    expect(row("On Team login")).toContain("Weekly usage limited");
+    expect(row("On Default")).not.toContain("usage limited");
+  });
+
   it("does not apply a Fable-scoped limit to an ordinary Claude pane", () => {
     seedSidebarState({
       sessions: [makeSession({

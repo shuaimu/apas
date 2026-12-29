@@ -1,6 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MachineWithProjects, SessionInfo } from "@/lib/store";
+import { useStore, type MachineWithProjects, type SessionInfo } from "@/lib/store";
 import { readSelectedPane } from "@/lib/mobileSelectedPane";
 import { MobileCodeHome, type MobileCodeHomeProps } from "./MobileCodeHome";
 
@@ -490,6 +490,48 @@ describe("MobileCodeHome", () => {
       "Open Older agent in older",
       "Open Legacy agent in legacy",
     ]);
+  });
+
+  it("limits a tab on a named Codex login by that login, not by the machine's own", async () => {
+    const machineId = "50000000-0000-4000-8000-000000000002";
+    const limited = { sevenDay: { utilization: 1 }, usageLimited: { window: "weekly" as const, resetsAt: "2099-08-23T13:00:00Z" } };
+    stubBootstrap({
+      sessions: [{
+        id: "session-a", cli_client_id: "cli-a", project_name: "mako", hostname: "zoo-005", status: "active", is_active: true,
+        panes: [
+          { pane_id: 1, label: "On Default", kind: "terminal", provider: "codex", is_working: false, machine_id: machineId },
+          { pane_id: 2, label: "On Team login", kind: "terminal", provider: "codex", is_working: false, machine_id: machineId, codex_instance: "0a1b2c3d4e5f" },
+          // The server says so itself, as in the protocol's
+          // server-sessions-codex-instance.json: enough before any view came.
+          { pane_id: 3, label: "On Spare", kind: "terminal", provider: "codex", is_working: false, machine_id: machineId, codex_instance: "1b2c3d4e5f6a", usage_limited: { window: "weekly", resets_at: "2099-01-03T09:00:00Z" } },
+        ],
+      }],
+      machines: [],
+    });
+    renderHome({ active: true, legacySessions: [], usageLimits: new Map([["cli-a", { codex: limited }]]) });
+    fireEvent.click(await screen.findByRole("button", { name: "Idle sessions" }));
+    const row = async (label: string) => (await screen.findByRole("button", { name: `Open ${label} in mako` })).textContent;
+    expect(await row("On Default")).toContain("Weekly usage limited");
+    expect(await row("On Team login")).not.toContain("usage limited");
+    expect(await row("On Spare")).toContain("Weekly usage limited");
+
+    // Its own login runs out: that comes with the machine's view.
+    try {
+      act(() => useStore.setState({
+        codexInstances: {
+          [machineId]: {
+            accessible: true, online: true, supported: true, isOwner: true, canAdd: true, revision: 1,
+            instances: [{
+              instanceId: "0a1b2c3d4e5f", name: "Team login", state: "signed_in", signedInByMe: true, runningTabs: 1, limits: limited,
+              canSignIn: false, canCancel: false, canSignOut: true, canRename: true, canDelete: true,
+            }],
+          },
+        },
+      }));
+      expect(await row("On Team login")).toContain("Weekly usage limited");
+    } finally {
+      act(() => useStore.setState({ codexInstances: {} }));
+    }
   });
 
   it("puts a provider-blocked pane below idle panes and shows its reset status", async () => {

@@ -196,6 +196,20 @@ describe("ResourceUseRollup", () => {
     expect(screen.queryByText("cursor-agent")).toBeNull();
   });
 
+  it("shows the machine's own Codex login only for a tab that runs on it", () => {
+    // These numbers are the Default login's. A tab on a named login spends
+    // another one, whose usage its own toolbar shows.
+    const usageLimits = usageByClient([["cli-a", { codex: { sevenDay: { utilization: 0.12 } } }]]);
+    const named: PaneConfig = { ...pane(1, "codex"), codex_instance: "0a1b2c3d4e5f" };
+    seedRollup({ paneConfigs: [named], usageLimits });
+    const { rerender } = render(<ResourceUseRollup />);
+    expect(screen.queryByText("Codex")).toBeNull();
+
+    seedRollup({ paneConfigs: [named, pane(2, "codex")], usageLimits });
+    rerender(<ResourceUseRollup />);
+    expect(within(providerCard("Codex")).getByText("12%")).toBeTruthy();
+  });
+
   it("adds no card for a retired Pi tab, like the other retired providers", () => {
     // Pi can no longer be launched. An old tab of it stays in the roster as
     // read-only history, but it cannot run, so it has no limits to show, not
