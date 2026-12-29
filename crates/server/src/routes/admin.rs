@@ -423,6 +423,9 @@ pub async fn update_lifecycle(
         .db
         .set_project_lifecycle(actor_id, &project_id, lifecycle)
         .await?;
+    // Nobody reaches a machine through a suspended project, and they do again
+    // once it is active. Before anything that can fail.
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     if lifecycle == ProjectLifecycle::Suspended {
         if changed {
             crate::open_state::note_administrative_close(
@@ -436,9 +439,6 @@ pub async fn update_lifecycle(
         crate::jobs::cancel_project_jobs(&state, &project_id, "project_suspended").await?;
         state.sessions.stop_project_runtime(&project_id).await;
     }
-    // Nobody reaches a machine through a suspended project, and they do again
-    // once it is active. Their logins stay.
-    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(
         serde_json::json!({ "success": changed, "status": lifecycle.as_str() }),

@@ -215,6 +215,8 @@ async fn validate_member_policy(
     ))
 }
 
+/// Apply a committed change of what a member may use. Call it before anything
+/// that can fail, or a failure leaves them what they lost.
 async fn refresh_member_runtime_access(state: &AppState, membership: &ClusterMembership) {
     let (Ok(cluster_owner), Ok(member_id)) = (
         uuid::Uuid::parse_str(&membership.cluster_owner_user_id),
@@ -392,8 +394,8 @@ pub async fn add_member(
         .await
         .map_err(|error| AppError::BadRequest(error.to_string()))?;
     // This endpoint is an upsert and can revoke an existing machine grant.
-    crate::jobs::reconcile_authority(&state).await?;
     refresh_member_runtime_access(&state, &membership).await;
+    crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(membership.into()))
 }
 
@@ -440,8 +442,8 @@ pub async fn update_member(
         .await
         .map_err(|error| AppError::BadRequest(error.to_string()))?
         .ok_or_else(|| AppError::NotFound("Active cluster member not found".to_string()))?;
-    crate::jobs::reconcile_authority(&state).await?;
     refresh_member_runtime_access(&state, &membership).await;
+    crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(membership.into()))
 }
 
@@ -457,7 +459,6 @@ pub async fn revoke_member(
         .revoke_cluster_membership(&owner.id, &user_id)
         .await
         .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    crate::jobs::reconcile_authority(&state).await?;
     if let Ok(member_id) = uuid::Uuid::parse_str(&user_id) {
         state
             .sessions
@@ -478,6 +479,7 @@ pub async fn revoke_member(
             .broadcast_machines_update_for_user(&member_id);
         crate::codex_instances::access_changed(&state, &[member_id]).await;
     }
+    crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(serde_json::json!({ "success": success })))
 }
 
@@ -906,6 +908,9 @@ pub async fn update_lifecycle(
         .db
         .set_project_lifecycle(&actor.id, &project_id, lifecycle)
         .await?;
+    // Nobody reaches a machine through a suspended project, and they do again
+    // once it is active. Before anything that can fail.
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     if lifecycle == ProjectLifecycle::Suspended {
         if changed {
             crate::open_state::note_administrative_close(
@@ -919,9 +924,6 @@ pub async fn update_lifecycle(
         crate::jobs::cancel_project_jobs(&state, &project_id, "project_suspended").await?;
         state.sessions.stop_project_runtime(&project_id).await;
     }
-    // Nobody reaches a machine through a suspended project, and they do again
-    // once it is active. Their logins stay.
-    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(
         serde_json::json!({ "success": changed, "status": lifecycle.as_str() }),
