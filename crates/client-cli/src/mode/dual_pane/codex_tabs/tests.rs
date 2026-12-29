@@ -468,6 +468,10 @@ fn a_tab_whose_instance_cannot_be_used_starts_nowhere() {
 /// it signals nothing.
 fn pane_host_on(project_id: Uuid, pane_id: u32, codex_instance: Option<&str>) -> PathBuf {
     let runtime_id = Uuid::new_v4();
+    let login = codex_instance.map(|instance| crate::pane_host::CodexLogin {
+        instance,
+        sign_in: "one sign-in",
+    });
     let paths = crate::pane_host::runtime_paths(project_id, pane_id, runtime_id).unwrap();
     let descriptor = crate::pane_host::RuntimeDescriptor {
         protocol_version: crate::pane_host::HOST_PROTOCOL_VERSION,
@@ -478,11 +482,11 @@ fn pane_host_on(project_id: Uuid, pane_id: u32, codex_instance: Option<&str>) ->
         owner_uid: unsafe { libc::getuid() },
         controller_generation: 1,
         controller_id: None,
-        session_name: format!("ph_{pane_id}_codex_tabs_test"),
+        session_name: crate::pane_host::host_session_name(pane_id, runtime_id, login),
         socket_path: paths.socket.clone(),
         credential_path: paths.credential.clone(),
         created_at_unix_ms: 0,
-        codex_instance: codex_instance.map(ToString::to_string),
+        codex_instance: None,
     };
     crate::pane_host::write_private(
         &paths.descriptor,
@@ -1612,4 +1616,23 @@ fn a_tab_follows_the_module_that_keeps_the_instances() {
         refused(MISSING_STATUS);
         assert_eq!(codex.launches(), 3);
     });
+}
+
+/// A pane host is adopted only by a tab on the sign-in it was started under,
+/// so a tab has to carry the one it was let onto.
+#[test]
+fn a_tab_carries_the_sign_in_it_was_let_onto() {
+    use crate::codex_instances::testing::TestInstance;
+    let instance = TestInstance::signed_in();
+    let (project, panes) = (Uuid::new_v4(), TerminalPanes::default());
+    let sign_in_now = || {
+        let (_, tab) = begin(&instance.id, project, 1, &panes).unwrap();
+        assert_eq!(tab.login().instance, instance.id);
+        tab.login().sign_in.to_string()
+    };
+    let first = sign_in_now();
+    assert_eq!(sign_in_now(), first);
+    instance.sign_out();
+    instance.sign_in();
+    assert_ne!(sign_in_now(), first);
 }

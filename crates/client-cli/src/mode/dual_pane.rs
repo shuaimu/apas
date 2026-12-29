@@ -1608,7 +1608,10 @@ fn leads_own_process_group(_pid: u32) -> bool {
 /// Returns whether the group signal went out. `false` means the pane doesn't
 /// lead a group and the caller must fall back to killing the child directly.
 fn sigterm_pane_child_group(pid: u32) -> bool {
-    if !leads_own_process_group(pid) {
+    // A child reaped earlier has given its number away.
+    if !leads_own_process_group(pid)
+        || !crate::terminal_pane::provider_group::is_unreaped_child(pid as i32)
+    {
         return false;
     }
     #[cfg(unix)]
@@ -11510,6 +11513,18 @@ mod tests {
             child.try_wait().is_ok(),
             "child must be reaped, not left a zombie"
         );
+    }
+
+    /// An agent that was reaped has given its number away, and another agent
+    /// may lead a group with it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_group_that_is_no_childs_is_never_group_killed() {
+        let agent = crate::terminal_pane::provider_group::tests::Bystander::started_by_another();
+        assert!(super::leads_own_process_group(agent.pid() as u32));
+        assert!(!super::sigterm_pane_child_group(agent.pid() as u32));
+        thread::sleep(Duration::from_millis(300));
+        assert!(agent.runs());
     }
 
     // --- instances of one project on several machines ----------------------

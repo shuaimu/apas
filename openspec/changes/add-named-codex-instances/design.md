@@ -298,6 +298,8 @@ pub fn subscribe() -> tokio::sync::broadcast::Receiver<InstanceEvent>;
 
 `begin_launch` fails with one of the two texts above. Each project's runtime subscribes, ends the matching terminals, and records the status through `launch_status`, so that it survives a reconnect. At project start, a tab whose instance is not usable is left out of the pane hosts to keep, as a retired tab is, so its old process is not adopted.
 
+A tab adopts a pane host only if the host was started on the same instance under the same sign-in (`TabLease::sign_in`). Any other host of the tab is ended, and the conversation is resumed in a new process. Without the second half, a host that survived a daemon crash would become B's tab with A's login, if A signed out and B signed in before the project started. The host's tmux session name holds the instance's id and a digest of the sign-in. It is not a field of `runtime.json`, because the host rewrites that file whenever it is adopted, and a host that runs an older `apas` drops fields it does not know. The name survives. A host on Default has the name it always had.
+
 ### 8. What people see
 
 **Choosing a login.** After Codex is chosen, the `+` menu and the phone's Add agent sheet show **Codex login** when the target machine is online, supports this, and has a named instance. Without one, choosing Codex creates the tab at once, as today.
@@ -392,13 +394,15 @@ The command has `requested_by: None`. A daemon that answers "already signed out"
 | Web bundle | Never sends `codex_instance`, so it creates Default tabs. It shows an instance's tab as a normal Codex tab. It may show the Default login's limits for it |
 | Native build | Receives no new frame, ignores the new tab field, launches on Default |
 | Daemon and CLI | Offer Default only. The view has `supported: false`, and the machine's section reads "Reboot `<host>` to update it." A tab request with an instance is refused with "`<host>` runs an older APAS without Codex instances. Reboot `<host>` to update it." |
-| An older CLI on another machine that shares `.apas` | Keeps this machine's tabs as they are. The locked merge preserves unknown fields, and `project_instances.rs` tests that |
+| A CLI with `project_instances_v1`, so 26.11.16 or later, on another machine that shares `.apas` | Keeps this machine's tabs as they are. The locked merge preserves unknown fields, and `project_instances.rs` tests that |
+| **A CLI from before that, such as 26.08, on another machine that shares `.apas`** | **Runs the tab on Default.** It does not know which machine a tab belongs to, so it starts every tab in the file. It does not know `codex_instance` either, sets no `CODEX_HOME`, and Codex uses `~/.codex` of its user, which on a shared home is the same Default login. Normally Codex shows its list of conversations, since the tab's own is not there. Its first save at project start also drops the field and the machine, so an updated machine later takes the tab over as a Default tab. The claim on the project prevents this only while an updated machine runs the project. Nothing in this change can prevent it: such a machine has to be updated first, see Migration |
+| An `apas` on the same machine that is older than its daemon, as pane host | Keeps the tab's login, see Decision 7. It signals the process group of an exited provider without checking whose the number is by now, so the daemon does not ask it to (`EndExited`) |
 
 ## Risks / Trade-offs
 
 - **OpenAI's terms.** See the next section. The notice informs people. It does not make the use permitted.
 - **A leaked login.** Anyone with a tab on the machine can copy one. Decision 4 says what would help.
-- **Rolling a machine back to an older CLI turns its instance tabs into Default tabs.** The older CLI drops the unknown field when it saves its own tabs, and then spends the owner's login. Close those tabs before a rollback.
+- **Rolling a machine back to an older CLI runs its instance tabs on Default.** The older CLI does not know the field, so it starts them on the owner's login. Close those tabs before a rollback.
 - **"Use your own login" is not enforced.** Default stays available to everyone who may run tabs, as today. See question 5.
 - **Tabs opened outside APAS's checks.** `apas --headless`, a debugging run in its own process, reads the list but does not hear a sign-out. Its tabs lose their login only when the tokens stop working.
 - **A pane host that no project has adopted yet**, after a daemon crash, is not ended by a sign-out. It is dropped at the project's next start, or when its lease ends.
@@ -418,7 +422,7 @@ Read on 2026-12-28. This is a reading of the text, not legal advice.
 
 ## Migration
 
-No data migration. The server, then the web, then the CLI. After each step the older parts behave as before. A machine gains the feature at its daemon reboot, which its owner decides. On a cluster whose homes are on NFS, `/var/lib/apas/users/<uid>` must exist first. On zoo-005 it does.
+No data migration. The server, then the web, then the CLI. After each step the older parts behave as before. A machine gains the feature at its daemon reboot, which its owner decides. **Before the first instance is created on a machine, every other machine that shares its home or a project directory with it must run 26.11.16 or later**; an older one would run the instance's tabs on Default (section 11). The Machines page shows each machine's version. A machine that is offline counts too, since it can come back with its old version. On a cluster whose homes are on NFS, `/var/lib/apas/users/<uid>` must exist first. On zoo-005 it does.
 
 To roll back: close the tabs that use an instance, sign out and delete the instances, then roll back CLI, web, server. Rolling back the web or the server alone is safe at any time. An older CLI leaves the instances' directories, logins included, on the disk; remove `<root>` by hand if they were not deleted first.
 

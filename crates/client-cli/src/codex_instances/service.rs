@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uuid::Uuid;
 
 use super::app_server::{self, AppServer, CodexError, Processes};
-use super::storage::{ChangeError, InstanceDir, Record, Storage, Unavailable};
+use super::storage::{new_sign_in, ChangeError, InstanceDir, Record, Storage, Unavailable};
 use super::{CodexInstancePaths, InstanceEvent, TabLease, MISSING_STATUS, SIGNED_OUT_STATUS};
 
 /// How many events a slow project may fall behind before it misses one.
@@ -156,6 +156,8 @@ pub(super) struct Entry {
     record: Record,
     dir: InstanceDir,
     found: Found,
+    /// The list on disk has this record's `sign_in`.
+    sign_in_stored: bool,
     closing: Option<Closing>,
     sign_in: Option<SignIn>,
     failure: Option<CodexSignInFailure>,
@@ -183,6 +185,7 @@ impl Entry {
     fn new(record: Record, dir: InstanceDir, found: Found) -> Self {
         let limits = (found == Found::Login).then(|| dir.read_limits()).flatten();
         Self {
+            sign_in_stored: record.sign_in.is_some(),
             record,
             dir,
             found,
@@ -230,6 +233,16 @@ impl Entry {
     /// in twice for a moment.
     fn running_tabs(&self) -> usize {
         self.leases.values().collect::<HashSet<_>>().len()
+    }
+
+    /// Which login this is, for a tab's lease. A login that appeared without
+    /// APAS gets its text here, when the first one asks.
+    fn which_sign_in(&mut self) -> &str {
+        let stored = &mut self.sign_in_stored;
+        self.record.sign_in.get_or_insert_with(|| {
+            *stored = false;
+            new_sign_in()
+        })
     }
 
     fn login_is_gone(&mut self, found: Found) {
@@ -468,6 +481,7 @@ impl Service {
             return Err(SIGNED_OUT_STATUS.to_string());
         }
         entry.leases.insert(lease, (project_id, pane_id));
+        let sign_in = entry.which_sign_in().to_string();
         state.next_lease += 1;
         drop(state);
         self.changed();
@@ -477,6 +491,7 @@ impl Service {
                 service: self.clone(),
                 instance_id: instance_id.to_string(),
                 lease,
+                sign_in,
             },
         ))
     }
@@ -997,10 +1012,12 @@ impl Service {
         let signed_in_at = super::now();
         let note = {
             let signed_in_at = signed_in_at.clone();
+            let sign_in = new_sign_in();
             move |record: &mut Record| {
                 record.signed_in_by = Some(person);
                 record.signed_in_at = Some(signed_in_at);
                 record.account = None;
+                record.sign_in = Some(sign_in);
             }
         };
         self.change_on_disk(id, note.clone())
@@ -1013,6 +1030,7 @@ impl Service {
                 return None;
             }
             note(&mut entry.record);
+            entry.sign_in_stored = true;
             entry.asking = entry.sign_in.take().map(|sign_in| sign_in.cancel);
             entry.found = Found::Login;
             entry.limits = None;
@@ -1329,6 +1347,37 @@ impl Service {
                 continue;
             }
             self.apply(&target.id, target.login, found).await;
+            self.store_sign_in(&target.id).await;
+        }
+    }
+
+    /// Write down which login this is, if it appeared without APAS. Until that
+    /// succeeds, a later daemon makes up another text, and a process from
+    /// before is not taken over.
+    async fn store_sign_in(&self, id: &str) {
+        let unstored = self.with(id, |entry| {
+            let wanted = entry.found == Found::Login
+                && entry.sign_in.is_none()
+                && entry.closing.is_none()
+                && !entry.sweeping;
+            let sign_in = wanted.then(|| entry.which_sign_in().to_string());
+            sign_in.filter(|_| !entry.sign_in_stored)
+        });
+        let Some(sign_in) = unstored.flatten() else {
+            return;
+        };
+        let stored = {
+            let sign_in = sign_in.clone();
+            self.change_on_disk(id, move |record| record.sign_in = Some(sign_in))
+                .await
+        };
+        match stored {
+            Ok(()) => {
+                self.with(id, |entry| {
+                    entry.sign_in_stored = entry.record.sign_in.as_ref() == Some(&sign_in);
+                });
+            }
+            Err(error) => self.log_not_saved(id, &error),
         }
     }
 
@@ -1608,8 +1657,11 @@ impl Service {
         self.changed();
     }
 
-    pub(super) fn look_for_test(&self, id: &str) {
-        self.with(id, |entry| entry.found = look(&entry.dir));
+    pub(super) fn sign_in_for_test(&self, id: &str) {
+        self.with(id, |entry| {
+            entry.found = look(&entry.dir);
+            entry.record.sign_in = Some(new_sign_in());
+        });
         self.changed();
     }
 
