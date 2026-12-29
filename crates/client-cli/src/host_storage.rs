@@ -61,6 +61,36 @@ pub(crate) fn durable_user_root() -> Option<PathBuf> {
     durable_user_root_in(Path::new(USERS_DIR), uid, 0)
 }
 
+/// Whether `path` is on a disk of this machine rather than on a network share.
+/// State that belongs to one machine (SQLite databases, logins) must not be on
+/// a home directory that several machines mount.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_local_disk(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path lives through the call, and only a successful statfs
+    // initializes the structure read below.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(!is_network_filesystem(
+        unsafe { stat.assume_init() }.f_type as u32,
+    ))
+}
+
+/// Only the Linux clusters here mount homes over a network.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn on_local_disk(_path: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// NFS, CIFS, SMB2 and SMB, by their `statfs` numbers.
+#[cfg(target_os = "linux")]
+fn is_network_filesystem(kind: u32) -> bool {
+    matches!(kind, 0x6969 | 0xff534d42 | 0xfe534d42 | 0x517b)
+}
+
 pub fn legacy_provider_root() -> PathBuf {
     PathBuf::from(format!("/var/tmp/apas-providers-{}", unsafe {
         libc::getuid()
@@ -87,6 +117,22 @@ pub fn pane_host_bin_dir() -> PathBuf {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_network_share_is_not_a_local_disk() {
+        for network in [0x6969, 0xff534d42, 0xfe534d42, 0x517b] {
+            assert!(is_network_filesystem(network), "{network:#x}");
+        }
+        // ext, XFS, Btrfs, ZFS, tmpfs and overlayfs.
+        for local in [
+            0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0x01021994, 0x794c7630,
+        ] {
+            assert!(!is_network_filesystem(local), "{local:#x}");
+        }
+        assert!(on_local_disk(Path::new("/proc")).unwrap());
+        assert!(on_local_disk(Path::new("/no/such/directory")).is_err());
+    }
 
     #[test]
     fn selects_only_an_owner_private_directory_under_admin_control() {
