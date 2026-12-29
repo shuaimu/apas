@@ -496,7 +496,7 @@ impl Service {
         self.changed();
         for (id, dir, accepted) in unfinished {
             tracing::info!(instance_id = %id, "finishing what an earlier daemon began: a Codex instance is signed out or deleted");
-            tokio::spawn(self.clone().close(id, dir, accepted));
+            tokio::spawn(self.clone().close(id, dir, accepted, true));
         }
     }
 
@@ -959,7 +959,7 @@ impl Service {
         // now. A disk that cannot be written to does not keep a login: then it
         // is done without that.
         self.save(&id).await;
-        tokio::spawn(self.clone().close(id.clone(), dir, accepted));
+        tokio::spawn(self.clone().close(id.clone(), dir, accepted, false));
         Ok(id)
     }
 
@@ -1198,7 +1198,7 @@ impl Service {
 
     /// Do what was accepted. Every step can be repeated: the next daemon starts
     /// from the beginning when this one ends on the way.
-    async fn close(self, id: String, dir: InstanceDir, accepted: Accepted) {
+    async fn close(self, id: String, dir: InstanceDir, accepted: Accepted, begun_earlier: bool) {
         let Accepted { what, requested_by } = accepted;
         // No new tab starts any more. Only when the running ones have ended
         // can no Codex write the login back.
@@ -1267,8 +1267,10 @@ impl Service {
                     });
                 }
                 None => {
-                    // One that this did not see end can write once more.
-                    entry.sweep_until = (hosts > 0 || !quiet).then(|| now + self.timings().settle);
+                    // One that this did not see end can write once more. Of
+                    // those that an earlier daemon was ending nothing is known.
+                    entry.sweep_until =
+                        (hosts > 0 || !quiet || begun_earlier).then(|| now + self.timings().settle);
                     entry.sweeping = !entry.leases.is_empty() || entry.sweep_until.is_some();
                     entry.retry_after = None;
                     entry.deleted = what == Closing::Delete;

@@ -294,7 +294,7 @@ A login that OpenAI has expired still reads as signed in; Codex says so in the t
 5. If `auth.json` still exists, the daemon deletes it without reading it. If that fails, the instance stays signed in and the reason is shown.
 6. A process that this did not see end can still write the login back. While there may be one, no tab and no sign-in starts, and whatever appears is removed: until the tabs that outlived step 2 have ended, and for 10 seconds after a pane host or a private Codex was ended from outside. Then `closing` is cleared.
 
-**It is finished also if the daemon ends on the way.** The next one finds `closing` and starts again from step 1. Every step can be repeated. If the list cannot be written, as on a full disk, the sign-out goes on without the note: an instance whose login cannot be removed because of that would be worse. The list is then written as soon as it can be.
+**It is finished also if the daemon ends on the way.** The next one finds `closing` and starts again from step 1. Every step can be repeated. The 10 seconds of step 6 then always pass, because a Codex that the last daemon was ending may still run without a pane host that says so. If the list cannot be written, as on a full disk, the sign-out goes on without the note: an instance whose login cannot be removed because of that would be worse. The list is then written as soon as it can be.
 
 The tabs and their history stay. After a new sign-in, rebooting a tab's agent resumes its conversation, **now with the new person's login**. APAS cannot see whether OpenAI revoked the old tokens, so the confirmation tells the person where to end the session at OpenAI.
 

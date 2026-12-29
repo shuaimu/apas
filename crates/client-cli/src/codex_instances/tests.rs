@@ -1382,6 +1382,36 @@ fn an_accepted_sign_out_or_deletion_survives_the_daemon() {
     }
 }
 
+/// The last daemon had closed a tab's terminal when it ended. Its pane host is
+/// gone, so nothing says that its Codex still runs, and that one stores a
+/// refreshed login on its way out.
+#[test]
+fn a_codex_that_ends_after_the_daemon_does_not_bring_the_login_back() {
+    let codex = StandIn::new("ok");
+    let (id, _) = a_daemon_dies(&codex, timings(), sign_out, true, |_, _| true);
+    let login = codex.root().join(&id).join("home/auth.json");
+    a_runtime().block_on(async {
+        let settle = Duration::from_secs(2);
+        let service = codex.service_with(
+            Timings {
+                settle,
+                ..timings()
+            },
+            "http://127.0.0.1:9/",
+        );
+        eventually("the sign-out", || (!login.exists()).then_some(())).await;
+        tokio::time::sleep(settle / 4).await;
+        fs::write(&login, "{}").unwrap();
+        eventually("the end of it", || {
+            assert!(!service.is_usable(&id), "a tab can start on it");
+            (!list_of(&codex).contains("closing") && !login.exists()).then_some(())
+        })
+        .await;
+        assert_eq!(service.report().instances[0].state, SignInState::SignedOut);
+        service.stop().await;
+    });
+}
+
 #[test]
 fn a_deletion_survives_the_daemon_at_each_step_of_its_own() {
     for removed in [false, true] {
