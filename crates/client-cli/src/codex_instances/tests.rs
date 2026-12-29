@@ -863,9 +863,12 @@ async fn a_sign_out_waits_for_the_tabs_and_then_removes_the_login() {
         instance_id: id.clone(),
         status: SIGNED_OUT_STATUS,
     };
-    // Told more than once, for a tab that was only just starting.
-    assert_eq!(events.recv().await.unwrap(), ended);
-    assert_eq!(events.recv().await.unwrap(), ended);
+    // Told again and again, for a tab that was only just starting. All that
+    // time the sign-out waits: one that went on would stop telling.
+    for _ in 0..20 {
+        let told = tokio::time::timeout(Duration::from_secs(30), events.recv()).await;
+        assert_eq!(told.expect("it still waits").unwrap(), ended);
+    }
     // No other tab starts, and the login stays while the tab can use it.
     assert_eq!(
         lab.service
@@ -1139,6 +1142,26 @@ async fn a_linked_or_open_directory_is_neither_used_nor_followed() {
     lab.until(&id, |report| report.state == SignInState::SignedIn)
         .await;
     assert!(lab.service.begin_launch(&id, Uuid::new_v4(), 1).is_ok());
+
+    // Only the login is a link. Logging out would end the login it leads to.
+    fs::remove_file(home.join("auth.json")).unwrap();
+    symlink(default_login.join("auth.json"), home.join("auth.json")).unwrap();
+    assert!(lab.service.begin_launch(&id, Uuid::new_v4(), 1).is_err());
+    let calls = lab.codex.calls().len();
+    lab.sign_out(&id).await.unwrap();
+    let report = lab.until(&id, |report| report.failure.is_some()).await;
+    assert_eq!(report.state, SignInState::Unknown);
+    assert_eq!(
+        report.failure.unwrap().message,
+        "This Codex login's directory on zoo-005 is open to others or leads elsewhere, so nothing in it was touched. Delete the login instead."
+    );
+    lab.ask(delete(&id)).await.unwrap();
+    eventually("the deletion", || {
+        lab.service.report().instances.is_empty().then_some(())
+    })
+    .await;
+    assert!(default_login.join("auth.json").exists());
+    assert_eq!(lab.codex.calls().len(), calls, "Codex never ran on it");
     lab.finish().await;
 }
 

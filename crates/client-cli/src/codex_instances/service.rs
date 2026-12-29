@@ -114,8 +114,8 @@ struct State {
 enum Found {
     Login,
     NoLogin,
-    /// A directory is a link or open to others. It is not used, because it
-    /// may lead somewhere else, such as to the Default login.
+    /// A directory is a link or open to others, or the login is a link. It is
+    /// not used, because it may lead to the Default login.
     NotPrivate,
 }
 
@@ -747,7 +747,7 @@ impl Service {
                     return Err("This Codex login is already signed in. Sign it out first.");
                 }
                 if found == Found::NotPrivate {
-                    return Err("This Codex login's directory is not private to the machine's owner, so it is not used. Delete it and add another.");
+                    return Err("This Codex login's directory is open to others or leads elsewhere, so it is not used. Delete the login and add another.");
                 }
                 if entry.sweeping || entry.asking.is_some() {
                     // Its Codex still has the earlier login and could write it
@@ -1092,6 +1092,10 @@ impl Service {
         let failure = removed.err().map(|kind| {
             tracing::warn!(instance_id = %id, %kind, "a Codex instance could not be signed out or deleted");
             match closing {
+                Closing::SignOut if found == Found::NotPrivate => format!(
+                    "This Codex login's directory on {} is open to others or leads elsewhere, so nothing in it was touched. Delete the login instead.",
+                    self.hostname()
+                ),
                 Closing::SignOut => format!(
                     "The stored login could not be removed from {} ({kind}). It is still signed in there.",
                     self.hostname()

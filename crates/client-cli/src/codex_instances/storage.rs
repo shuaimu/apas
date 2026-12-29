@@ -384,14 +384,15 @@ impl InstanceDir {
         config.write_all(CONFIG.as_bytes())
     }
 
-    /// Whether every directory is this user's own, private and no link. A link
-    /// could lead into the owner's `~/.codex`, and so spend, or on a sign-out
-    /// remove, the Default login.
+    /// Whether every directory is this user's own, private and no link, and the
+    /// login is no link either. A link could lead into the owner's `~/.codex`,
+    /// and so spend, or on a sign-out end, the Default login.
     pub fn is_private(&self) -> bool {
         let paths = self.paths();
         check_private(&self.0).is_ok()
             && check_private(&paths.home).is_ok()
             && check_private(&paths.sqlite).is_ok()
+            && !fs::symlink_metadata(self.auth_file()).is_ok_and(|meta| meta.is_symlink())
     }
 
     /// Whether a login is stored, by the file's existence only. An error other
