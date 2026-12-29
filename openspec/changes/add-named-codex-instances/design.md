@@ -250,7 +250,7 @@ pub struct CodexSigningIn { mine: bool, code: Option<CodexDeviceCode> }
 
 Optional fields use `#[serde(default, skip_serializing_if = "Option::is_none")]`. Lists parse leniently: an entry that does not parse is dropped, not the frame. The large payloads are boxed, because inline ones once overflowed the server's stack. `ServerToCli` gains no variant, so `scope()` does not change. `CodexDeviceCode` gets a hand-written `Debug` that prints `[redacted]`.
 
-**The daemon is the source of truth.** It reports after each registration and after each change. The server keeps the last report per machine in memory only. After a server restart the list is unknown until the machine registers, and the web then offers plain Codex as today.
+**The daemon is the source of truth.** It reports after each registration and after each change. An accepted change is in a report before its answer goes out, on the same connection and without waiting for the limit of one report a second. The server decides the next change by the last report, and the web signs in to a new login at once. The server keeps the last report per machine in memory only. After a server restart the list is unknown until the machine registers, and the web then offers plain Codex as today.
 
 **Who gets the view.** A capable connection gets a machine's view after it signs in, for each machine its account owns or may use as a member; after it attaches a session, for each machine that runs or lists that project; and after each change, for as long as `codex_access` holds. When access ends it gets `accessible: false` with an empty list, and the web drops what it had. A machine that goes offline keeps its last list with `online: false`, and every change is refused.
 

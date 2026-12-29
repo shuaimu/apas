@@ -4684,6 +4684,15 @@ mod instance_tests {
             .await
         }
 
+        /// The machine's Codex instances as the server knows them now.
+        fn codex_instances(&self) -> Vec<shared::CodexInstanceReport> {
+            let reports = self.1.iter().filter_map(|message| match message {
+                DaemonToServer::CodexInstances { report } => Some(report.instances.clone()),
+                _ => None,
+            });
+            reports.last().unwrap()
+        }
+
         async fn receipt(&mut self, wanted: &str) -> Option<String> {
             self.next(|message| match message {
                 DaemonToServer::CodexInstanceReceipt {
@@ -4816,7 +4825,9 @@ mod instance_tests {
             };
             server.change_codex("add", add).await;
             let id = server.receipt("add").await.unwrap();
-            assert_eq!(server.codex_report().await, ["Team login"]);
+            // The server refuses a change to an instance that it was not told
+            // of, and the web signs in to a new one at once.
+            assert_eq!(server.codex_instances()[0].instance_id, id);
 
             let sign_in = shared::CodexInstanceAction::SignIn {
                 instance_id: id.clone(),
@@ -4824,6 +4835,7 @@ mod instance_tests {
             };
             server.change_codex("sign-in", sign_in).await;
             server.receipt("sign-in").await;
+            assert!(server.codex_instances()[0].pending.is_some());
             server.loop_answers().await;
             let cancel = shared::CodexInstanceAction::CancelSignIn { instance_id: id };
             server.change_codex("cancel", cancel).await;
@@ -4889,7 +4901,7 @@ mod instance_tests {
                 };
                 server.change_codex("add", add).await;
                 let instance_id = server.receipt("add").await.unwrap();
-                assert_eq!(server.codex_report().await, ["First"]);
+                assert_eq!(server.codex_instances()[0].name, "First");
                 // The server may ask for a sign-out more than once.
                 for asked in [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()] {
                     let sign_out = shared::CodexInstanceAction::SignOut {

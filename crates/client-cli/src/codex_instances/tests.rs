@@ -1513,28 +1513,99 @@ async fn an_unchanged_report_is_repeated_so_that_the_server_can_ask_again() {
     lab.finish().await;
 }
 
+/// Ask as the server does. The answer, and what this machine had reported when
+/// it came.
+async fn change(
+    lab: &Lab,
+    link: &mut Link,
+    action: Action,
+    finished: impl Fn(&[CodexInstanceReport]) -> bool,
+) -> (bool, Vec<CodexInstanceReport>) {
+    let asked = Uuid::new_v4().to_string();
+    link.command(CodexInstanceCommand {
+        request_id: asked.clone(),
+        requested_by: Some(lab.person),
+        action,
+    });
+    // The daemon's loop has other things to do, too.
+    eventually("the change", || {
+        finished(&lab.service.report().instances).then_some(())
+    })
+    .await;
+    let mut reported = None;
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(30), link.next()).await;
+        match next.expect("neither waits") {
+            DaemonToServer::CodexInstances { report } => reported = Some(report.instances),
+            DaemonToServer::CodexInstanceReceipt {
+                request_id,
+                accepted,
+                ..
+            } => {
+                assert_eq!(request_id, asked);
+                return (accepted, reported.unwrap_or_default());
+            }
+            _ => panic!("neither a report nor an answer"),
+        }
+    }
+}
+
+/// The server decides the next change by the last report.
 #[tokio::test]
-async fn an_answer_does_not_wait_for_the_next_report() {
+async fn an_accepted_change_is_reported_before_it_is_answered() {
     let lab = Lab::new("ok");
     let mut link = Link::new(lab.service.clone());
+    // One that waited for its time would never come.
+    link.between_reports = Duration::from_secs(3600);
     link.registered(&negotiated());
-    assert!(names(soon(&mut link).await).is_empty());
-    for request_id in ["1", "2"] {
-        link.command(CodexInstanceCommand {
-            request_id: request_id.into(),
-            requested_by: None,
-            action: Action::Add {
-                name: request_id.into(),
-            },
-        });
-    }
-    for wanted in ["1", "2"] {
-        let Some(DaemonToServer::CodexInstanceReceipt { request_id, .. }) = soon(&mut link).await
-        else {
-            panic!("not a receipt");
-        };
-        assert_eq!(request_id, wanted);
-    }
-    assert_eq!(names(Some(link.next().await)), ["1", "2"]);
+    assert!(names(link.report()).is_empty());
+
+    let add = |name: &str| Action::Add { name: name.into() };
+    let (accepted, reported) = change(&lab, &mut link, add("One"), |now| now.len() == 1).await;
+    assert!(accepted);
+    let id = reported[0].instance_id.clone();
+    let (accepted, reported) = change(&lab, &mut link, add("Two"), |now| now.len() == 2).await;
+    assert!(accepted);
+    assert_eq!(reported.len(), 2);
+    let other = reported
+        .into_iter()
+        .find(|instance| instance.instance_id != id);
+    let other = other.unwrap().instance_id;
+
+    let rename = Action::Rename {
+        instance_id: id.clone(),
+        name: "Three".into(),
+    };
+    let named = |now: &[CodexInstanceReport]| now.iter().any(|one| one.name == "Three");
+    let (accepted, reported) = change(&lab, &mut link, rename, named).await;
+    assert!(accepted && named(&reported));
+
+    let sign_in = Action::SignIn {
+        instance_id: id.clone(),
+        notice: 1,
+    };
+    let pending = |now: &[CodexInstanceReport]| now.iter().any(|one| one.pending.is_some());
+    let (accepted, reported) = change(&lab, &mut link, sign_in, pending).await;
+    assert!(accepted && pending(&reported));
+
+    // It changed nothing, so there is nothing to say before.
+    let (accepted, reported) = change(&lab, &mut link, add("Two"), |_| true).await;
+    assert!(!accepted);
+    assert!(reported.is_empty() || pending(&reported));
+
+    lab.codex.approve();
+    lab.until(&id, |report| report.account.is_some()).await;
+    lab.until_sign_in_ended(&id).await;
+    let signed_out = |now: &[CodexInstanceReport]| {
+        now.iter()
+            .all(|one| one.state == SignInState::SignedOut && one.pending.is_none())
+    };
+    let (accepted, reported) = change(&lab, &mut link, sign_out(&id), signed_out).await;
+    assert!(accepted && signed_out(&reported));
+    assert_eq!(reported.len(), 2);
+
+    let one_left = |now: &[CodexInstanceReport]| now.len() == 1 && now[0].instance_id == other;
+    let (accepted, reported) = change(&lab, &mut link, delete(&id), one_left).await;
+    assert!(accepted && one_left(&reported));
     lab.finish().await;
 }

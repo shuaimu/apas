@@ -30,7 +30,10 @@ pub(crate) struct Link {
     sent: Option<CodexMachineReport>,
     not_before: Instant,
     repeat_at: Instant,
+    pub(super) between_reports: Duration,
     pub(super) repeated_after: Duration,
+    /// An answer whose report goes first.
+    answer: Option<DaemonToServer>,
     receipts: mpsc::UnboundedReceiver<DaemonToServer>,
     answer_to: mpsc::UnboundedSender<DaemonToServer>,
 }
@@ -45,7 +48,9 @@ impl Link {
             sent: None,
             not_before: Instant::now(),
             repeat_at: Instant::now(),
+            between_reports: BETWEEN_REPORTS,
             repeated_after: REPEATED_AFTER,
+            answer: None,
             receipts,
             answer_to,
         }
@@ -82,7 +87,7 @@ impl Link {
             return None;
         }
         self.sent = Some(report.clone());
-        self.not_before = now + BETWEEN_REPORTS;
+        self.not_before = now + self.between_reports;
         self.repeat_at = now + self.repeated_after;
         Some(DaemonToServer::CodexInstances {
             report: Box::new(report),
@@ -91,15 +96,31 @@ impl Link {
 
     /// The next message for the server. Waits for ever when there is none.
     /// Dropping the future loses nothing.
+    ///
+    /// An accepted change is in a report before its answer goes out, at once
+    /// and whenever the last report was. The server decides the next change by
+    /// what it was reported: a person who adds a login and signs in to it
+    /// straight away would be told that it does not exist.
     pub async fn next(&mut self) -> DaemonToServer {
         if !self.negotiated {
             return std::future::pending().await;
         }
         loop {
+            if let Some(answer) = self.answer.take() {
+                return answer;
+            }
             let first = self.sent.is_none();
             tokio::select! {
                 biased;
-                Some(receipt) = self.receipts.recv() => return receipt,
+                Some(answer) = self.receipts.recv() => {
+                    if !matches!(
+                        answer,
+                        DaemonToServer::CodexInstanceReceipt { accepted: true, .. }
+                    ) {
+                        return answer;
+                    }
+                    self.answer = Some(answer);
+                }
                 () = due(&mut self.changes, first, self.not_before) => {}
                 () = tokio::time::sleep_until(self.repeat_at), if !first => {}
             }
