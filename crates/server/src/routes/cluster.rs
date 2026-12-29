@@ -242,6 +242,7 @@ async fn refresh_member_runtime_access(state: &AppState, membership: &ClusterMem
     state
         .sessions
         .broadcast_machines_update_for_user(&member_id);
+    crate::codex_instances::access_changed(state, &[member_id]).await;
 }
 
 pub async fn list_clusters(
@@ -475,6 +476,7 @@ pub async fn revoke_member(
         state
             .sessions
             .broadcast_machines_update_for_user(&member_id);
+        crate::codex_instances::access_changed(&state, &[member_id]).await;
     }
     Ok(Json(serde_json::json!({ "success": success })))
 }
@@ -857,6 +859,7 @@ pub async fn remove_project_member(
         .db
         .remove_project_member(&actor.id, &project_id, &user_id)
         .await?;
+    crate::codex_instances::user_access_changed(&state, &user_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(serde_json::json!({ "success": removed })))
 }
@@ -873,6 +876,7 @@ pub async fn transfer_owner(
         .transfer_project_ownership(&actor.id, &project_id, &request.user_id)
         .await
         .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(serde_json::json!({ "success": changed })))
 }
@@ -915,6 +919,9 @@ pub async fn update_lifecycle(
         crate::jobs::cancel_project_jobs(&state, &project_id, "project_suspended").await?;
         state.sessions.stop_project_runtime(&project_id).await;
     }
+    // Nobody reaches a machine through a suspended project, and they do again
+    // once it is active. Their logins stay.
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(
         serde_json::json!({ "success": changed, "status": lifecycle.as_str() }),

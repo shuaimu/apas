@@ -80,7 +80,8 @@ fn project_name(session: &SessionInfo) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// `info` with every attached instance of its project, each with whether
+/// `info` with what depends on `viewer`: the limits of its tabs on named Codex
+/// instances, and every attached instance of its project, each with whether
 /// `viewer` may use it. Older native builds never receive the instance-set
 /// frame, so this list is how they learn every host a project runs on.
 async fn with_instances(
@@ -92,6 +93,9 @@ async fn with_instances(
         Some(viewer) => super::ws_web::viewer_session_instances(state, &info.id, &viewer).await,
         None => state.sessions.session_instances(&info.id),
     };
+    if let Some(viewer) = viewer {
+        crate::codex_instances::fill_tab_limits(state, viewer, info.id, &mut info.panes).await;
+    }
     info
 }
 

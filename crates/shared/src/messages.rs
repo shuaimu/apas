@@ -3251,6 +3251,14 @@ pub struct MobilePaneSummary {
     /// client ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot: Option<crate::PaneAutopilotSummary>,
+    /// The opaque id of the named Codex instance the tab runs on; see
+    /// [`PaneConfig::codex_instance`]. Absent for the machine's Default login,
+    /// for other providers and from older servers; an older client ignores it.
+    /// `usage_limited` of a tab that has one is that instance's own limit, and
+    /// absent when this viewer may not see the instance. It is never the
+    /// Default login's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_instance: Option<String>,
 }
 
 /// Aggregated usage counters for a pane or project over one time window.
@@ -6920,9 +6928,11 @@ mod project_instances_tests {
         .unwrap();
         assert_eq!(summary.machine_id, None);
         assert_eq!(summary.hostname, None);
+        assert_eq!(summary.codex_instance, None);
         let written = serde_json::to_value(&summary).unwrap();
         assert!(written.get("machine_id").is_none(), "{written}");
         assert!(written.get("hostname").is_none(), "{written}");
+        assert!(written.get("codex_instance").is_none(), "{written}");
     }
 
     #[test]

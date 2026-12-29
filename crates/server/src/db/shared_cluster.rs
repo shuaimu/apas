@@ -672,6 +672,27 @@ impl Database {
             > 0)
     }
 
+    /// Whether `user_id` is a member of any project `owner_user_id` owns. A
+    /// suspended project counts, because it can be active again. One that is
+    /// being deleted does not.
+    pub async fn is_member_of_project_owned_by(
+        &self,
+        owner_user_id: &str,
+        user_id: &str,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            r#"SELECT COUNT(*) FROM project_members pm
+               JOIN projects p ON p.id = pm.project_id
+               WHERE pm.user_id = ? AND p.owner_user_id = ?
+                 AND p.lifecycle_status != 'deleting'"#,
+        )
+        .bind(user_id)
+        .bind(owner_user_id)
+        .fetch_one(&self.pool)
+        .await?
+            > 0)
+    }
+
     #[cfg(test)]
     pub async fn list_project_cluster_placements(
         &self,

@@ -625,6 +625,19 @@ fn codex_instance_fixtures_populate_the_new_fields() {
         }
     );
 
+    // Two Codex tabs, and only the one on a named instance says so.
+    match server("server-sessions-codex-instance.json") {
+        ServerToWeb::Sessions { sessions } => {
+            let [on_default, named] = &sessions[0].panes[..] else {
+                panic!("expected two tabs");
+            };
+            assert_eq!(on_default.codex_instance, None);
+            assert_eq!(named.codex_instance.as_ref(), Some(&theirs.instance_id));
+            assert_eq!(named.usage_limited.as_ref().unwrap().window, "weekly");
+        }
+        other => panic!("expected Sessions, got {other:?}"),
+    }
+
     match web("web-add-pane-codex-instance.json") {
         WebToServer::AddPane {
             codex_instance,

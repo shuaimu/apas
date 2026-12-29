@@ -112,6 +112,7 @@ pub async fn transfer_owner(
             "Project ownership changed concurrently".to_string(),
         ));
     }
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
 
     if let Ok(old_owner_id) = Uuid::parse_str(&actor.id) {
@@ -172,6 +173,7 @@ pub async fn leave_project(
             "Project membership changed concurrently".to_string(),
         ));
     }
+    crate::codex_instances::user_access_changed(&state, &actor.id).await;
     crate::jobs::reconcile_authority(&state).await?;
     if let Ok(user_id) = Uuid::parse_str(&actor.id) {
         state
@@ -219,6 +221,7 @@ pub async fn delete_project(
             .await;
         }
     }
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::cancel_project_jobs(&state, &project_id, "project_deleting").await?;
     crate::jobs::reconcile_authority(&state).await?;
     schedule_project_cleanup(state, project_id);

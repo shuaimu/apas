@@ -228,9 +228,15 @@ pub async fn update_user(
             .update_cluster_user_status(actor_id, &target_user_id, status)
             .await
             .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        if status == AccountStatus::Suspended {
+            crate::codex_instances::user_access_changed(&state, &target_user_id).await;
+        }
         crate::jobs::reconcile_authority(&state).await?;
         if status == AccountStatus::Suspended {
             state.sessions.disconnect_user(&target_user_id).await;
+            // Its daemons are gone now too, which the people who use those
+            // machines are shown.
+            crate::codex_instances::user_access_changed(&state, &target_user_id).await;
         }
     }
     let user = state
@@ -358,6 +364,7 @@ pub async fn remove_project_member(
         .db
         .remove_project_member(actor_id, &project_id, &user_id)
         .await?;
+    crate::codex_instances::user_access_changed(&state, &user_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(serde_json::json!({ "success": removed })))
 }
@@ -380,6 +387,7 @@ pub async fn transfer_owner(
         .transfer_project_ownership(actor_id, &project_id, &request.user_id)
         .await
         .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(serde_json::json!({ "success": changed })))
 }
@@ -428,6 +436,9 @@ pub async fn update_lifecycle(
         crate::jobs::cancel_project_jobs(&state, &project_id, "project_suspended").await?;
         state.sessions.stop_project_runtime(&project_id).await;
     }
+    // Nobody reaches a machine through a suspended project, and they do again
+    // once it is active. Their logins stay.
+    crate::codex_instances::project_access_changed(&state, &project_id).await;
     crate::jobs::reconcile_authority(&state).await?;
     Ok(Json(
         serde_json::json!({ "success": changed, "status": lifecycle.as_str() }),

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod autopilot;
 pub mod autopilot_prompts;
+pub(crate) mod codex_instances;
 pub mod instances;
 pub(crate) mod load;
 mod local_projects;
@@ -198,6 +199,11 @@ pub struct SessionManager {
     /// outcome, and what each machine's part is derived from and viewers
     /// were last told; see `open_state.rs`.
     open_state: open_state::OpenStateRuntime,
+    /// Each machine's last report of its named Codex instances, the changes
+    /// waiting for a daemon's answer, and who was shown what; see
+    /// `codex_instances.rs`. Never persisted: a report can hold a one-time
+    /// sign-in code.
+    codex_instances: codex_instances::CodexInstancesRuntime,
     pane_launch_timing: Mutex<pane_launches::PaneLaunchTiming>,
 }
 
@@ -543,6 +549,7 @@ impl SessionManager {
             terminal_states: DashMap::new(),
             instance_starts: Mutex::new(Default::default()),
             open_state: Default::default(),
+            codex_instances: Default::default(),
             pane_launch_timing: Mutex::new(Default::default()),
         }
     }
@@ -1454,6 +1461,12 @@ impl SessionManager {
     }
 
     pub fn set_daemon_capabilities(&self, machine_id: Uuid, capabilities: Vec<String>) {
+        self.set_codex_support(
+            machine_id,
+            capabilities
+                .iter()
+                .any(|capability| capability == shared::CODEX_INSTANCES_CAPABILITY),
+        );
         self.daemon_capabilities
             .insert(machine_id, capabilities.into_iter().collect());
     }
@@ -1709,6 +1722,7 @@ impl SessionManager {
         // A new connection replaces the old one, which will not answer a
         // start sent on it.
         self.fail_instance_starts_for_machine(&machine_id);
+        self.codex_daemon_registering(&machine_id);
         // Nor will it answer a project start, and what this machine refused
         // or failed before is decided again now that it has registered.
         let mut affected = self.drop_machine_outcomes(&machine_id);
@@ -1753,6 +1767,7 @@ impl SessionManager {
         self.daemon_capabilities.remove(machine_id);
         self.fail_local_project_requests_for_machine(machine_id);
         self.fail_instance_starts_for_machine(machine_id);
+        self.give_up_codex_requests(machine_id);
         // A start sent on this connection will not be answered either.
         let mut affected = self.drop_machine_outcomes(machine_id);
         affected.extend(self.machine_project_ids(machine_id));
@@ -2581,6 +2596,7 @@ impl SessionManager {
         self.web_senders.remove(connection_id);
         self.web_users.remove(connection_id);
         self.web_capabilities.remove(connection_id);
+        self.forget_codex_viewer(connection_id);
         self.clear_local_project_requests_for_web(connection_id);
         // Remove this connection from any sessions it was viewing
         for mut session in self.sessions.iter_mut() {

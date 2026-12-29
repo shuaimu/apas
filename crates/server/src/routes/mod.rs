@@ -31,6 +31,28 @@ pub(crate) mod ws_web;
 
 pub use system_admin::seed_system_admin;
 
+/// Where a frame could not be parsed, for a log line. The error's own text can
+/// quote a value of the frame, and a frame can carry a name, an email or a
+/// one-time sign-in code.
+fn parse_error_position(error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "read",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "end of input",
+    };
+    // A value that does not fit a frame's type is found after the text was
+    // read, and serde then knows no position.
+    if error.line() == 0 {
+        return format!("{kind} error");
+    }
+    format!(
+        "{kind} error at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}
+
 pub fn create_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)

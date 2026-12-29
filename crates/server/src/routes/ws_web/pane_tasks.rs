@@ -156,6 +156,7 @@ async fn run(
         backstory: None,
         plan_review_mode: Default::default(),
         managed: false,
+        codex_instance: None,
     };
     let mut pane_config = spec.pane_config(pane_id, tag, host.hostname.clone());
     let binding = PaneTaskBinding::new(request.task_id, 1, 0, &prompt);
