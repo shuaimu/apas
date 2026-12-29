@@ -29,6 +29,8 @@ fn a_tab_is_counted_in_until_its_lease_is_dropped() {
     // The same tab's next process while the first one still ends.
     let (_, second) = begin_launch(&instance.id, project, 7).unwrap();
     assert_eq!(instance.running_tabs(), 1);
+    assert_eq!(second.sign_in(), lease.sign_in());
+    let first_sign_in = lease.sign_in().to_string();
     drop(lease);
     assert_eq!(instance.running_tabs(), 1);
     let (_, other_tab) = begin_launch(&instance.id, project, 8).unwrap();
@@ -54,7 +56,12 @@ fn a_tab_is_counted_in_until_its_lease_is_dropped() {
     // Its conversations can still be looked up.
     assert!(paths(&instance.id).is_some());
 
-    instance.sign_in();
+    let (_, lease) = {
+        instance.sign_in();
+        begin_launch(&instance.id, project, 7).unwrap()
+    };
+    assert_ne!(lease.sign_in(), first_sign_in);
+    drop(lease);
     assert!(is_usable(&instance.id));
     instance.delete();
     assert_eq!(
@@ -1201,6 +1208,88 @@ async fn a_login_that_apas_did_not_make_belongs_to_nobody_known() {
     fs::write(lab.auth_file(&id), "{}").unwrap();
     lab.until(&id, |report| report.account.is_some()).await;
     assert_eq!(asked(&lab), 2);
+    lab.finish().await;
+}
+
+/// What the lease of a tab started now says about the login.
+fn sign_in_of(service: &Service, id: &str) -> String {
+    let (_, lease) = service.begin_launch(id, Uuid::new_v4(), 1).unwrap();
+    let sign_in = lease.sign_in().to_string();
+    assert!(!format!("{lease:?}").contains(&sign_in));
+    sign_in
+}
+
+#[tokio::test]
+async fn a_lease_says_which_sign_in_it_is_for() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    let first = sign_in_of(&lab.service, &id);
+    assert_eq!(first.len(), 32);
+    assert_eq!(sign_in_of(&lab.service, &id), first);
+    // The next daemon knows it too.
+    let next = lab.codex.service_with(timings(), "http://127.0.0.1:9/");
+    assert_eq!(sign_in_of(&next, &id), first);
+    // It is for this machine alone.
+    let report = serde_json::to_string(&lab.service.report()).unwrap();
+    assert!(!report.contains(&first));
+    assert!(!lab.log.text().contains(&first));
+
+    // The same person again.
+    lab.sign_out(&id).await.unwrap();
+    lab.until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    let list = || fs::read_to_string(lab.codex.root().join("instances.json")).unwrap();
+    assert!(!list().contains("sign_in\""), "{}", list());
+    lab.start_sign_in(&id).await;
+    lab.until(&id, |report| report.account.is_some()).await;
+    assert_ne!(sign_in_of(&lab.service, &id), first);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_login_made_without_apas_has_a_sign_in_of_its_own_too() {
+    let lab = Lab::new("ok");
+    let id = lab.add().await;
+    let signed_in = || async {
+        fs::write(lab.auth_file(&id), "{}").unwrap();
+        lab.until(&id, |report| report.state == SignInState::SignedIn)
+            .await;
+        // The first tab may start before the list has it.
+        sign_in_of(&lab.service, &id)
+    };
+    let list = lab.codex.root().join("instances.json");
+    let stored = |sign_in: &str| fs::read_to_string(&list).unwrap().contains(sign_in);
+
+    let first = signed_in().await;
+    eventually("it to be stored", || stored(&first).then_some(())).await;
+    let next = lab.codex.service_with(timings(), "http://127.0.0.1:9/");
+    assert_eq!(sign_in_of(&next, &id), first);
+    next.stop().await;
+    fs::remove_file(lab.auth_file(&id)).unwrap();
+    lab.until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    assert_ne!(signed_in().await, first);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_that_cannot_be_stored_matches_nothing_later() {
+    let lab = Lab::new("ok");
+    let id = lab.add().await;
+    // Nothing can be written beside the list any more.
+    let root = lab.codex.root();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::write(lab.auth_file(&id), "{}").unwrap();
+    lab.until(&id, |report| report.state == SignInState::SignedIn)
+        .await;
+    let first = sign_in_of(&lab.service, &id);
+    some_checks().await;
+    assert_eq!(sign_in_of(&lab.service, &id), first);
+    lab.service.stop().await;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let next = lab.codex.service_with(timings(), "http://127.0.0.1:9/");
+    assert_ne!(sign_in_of(&next, &id), first);
+    next.stop().await;
     lab.finish().await;
 }
 

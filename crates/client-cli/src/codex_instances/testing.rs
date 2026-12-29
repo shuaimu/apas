@@ -66,17 +66,7 @@ impl TestInstance {
         let dir = InstanceDir::at(directory.path().canonicalize().unwrap().join(&id));
         dir.create().unwrap();
         let paths = dir.paths();
-        super::service().insert_for_test(
-            Record {
-                id: id.clone(),
-                name: format!("Test {id}"),
-                created_at: super::now(),
-                signed_in_by: None,
-                signed_in_at: None,
-                account: None,
-            },
-            dir,
-        );
+        super::service().insert_for_test(Record::new(id.clone(), format!("Test {id}")), dir);
         Self {
             id,
             paths,
@@ -84,10 +74,11 @@ impl TestInstance {
         }
     }
 
-    /// Store a login. It is no real one.
+    /// Store a login. It is no real one. Leases from now on have another
+    /// `sign_in` than before.
     pub fn sign_in(&self) {
         std::fs::write(self.paths.home.join("auth.json"), "{}").unwrap();
-        super::service().look_for_test(&self.id);
+        super::service().sign_in_for_test(&self.id);
     }
 
     /// What a tab sees of a sign-out: its launch is refused, and the event

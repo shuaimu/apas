@@ -24,6 +24,7 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -53,12 +54,36 @@ pub struct CodexInstancePaths {
 
 /// Held while a tab's process lives. Dropping it counts the tab out of its
 /// instance, which a sign-out waits for.
-#[derive(Debug)]
 #[must_use = "dropping the lease counts the tab out while its process still runs"]
 pub struct TabLease {
     service: Service,
     instance_id: String,
     lease: u64,
+    sign_in: String,
+}
+
+impl TabLease {
+    /// Which login this tab was let onto: a random text, made anew whenever
+    /// the instance is signed in to and kept while Codex only refreshes that
+    /// login, also across daemon restarts. A process that was started under
+    /// another one holds a login that is gone, and may not be taken over.
+    ///
+    /// It says nothing about the login or its person. It is for this machine
+    /// alone: do not send or log it.
+    pub fn sign_in(&self) -> &str {
+        &self.sign_in
+    }
+}
+
+// Not derived, so that no log line gets the text above.
+impl fmt::Debug for TabLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TabLease")
+            .field("instance_id", &self.instance_id)
+            .field("lease", &self.lease)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for TabLease {

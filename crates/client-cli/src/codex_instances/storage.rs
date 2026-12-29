@@ -62,15 +62,37 @@ pub(super) struct Record {
     pub signed_in_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<CodexAccountLabel>,
+    /// What [`super::TabLease::sign_in`] says of this login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
 }
 
 impl Record {
+    /// A signed-out instance.
+    pub fn new(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            created_at: super::now(),
+            signed_in_by: None,
+            signed_in_at: None,
+            account: None,
+            sign_in: None,
+        }
+    }
+
     /// Nothing about the login that is gone.
     pub fn forget_login(&mut self) {
         self.signed_in_by = None;
         self.signed_in_at = None;
         self.account = None;
+        self.sign_in = None;
     }
+}
+
+/// Random, so that no two sign-ins have the same and it tells nothing.
+pub(super) fn new_sign_in() -> String {
+    Uuid::new_v4().simple().to_string()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -229,14 +251,7 @@ impl Storage {
             let dir = self.dir(&id);
             fs::rename(&filling, &dir.0)?;
             added = Some(dir.0);
-            let record = Record {
-                id,
-                name,
-                created_at: super::now(),
-                signed_in_by: None,
-                signed_in_at: None,
-                account: None,
-            };
+            let record = Record::new(id, name);
             list.push(record.clone());
             Ok(record)
         });
