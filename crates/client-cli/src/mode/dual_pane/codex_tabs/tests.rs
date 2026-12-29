@@ -1554,3 +1554,62 @@ impl Drop for StopAtEnd<'_> {
         self.0.store(true, Ordering::SeqCst);
     }
 }
+
+/// The same against the module that keeps the instances, without a stand-in
+/// between: a tab starts on the instance's home, a sign-out ends it and waits
+/// for it, and nothing starts until someone signs in again.
+#[test]
+fn a_tab_follows_the_module_that_keeps_the_instances() {
+    use crate::codex_instances::testing::TestInstance;
+    on_a_test_machine(|root| {
+        let codex = StandInCodex::new(root);
+        let instance = TestInstance::signed_in();
+        let terminals = Terminals::new(root);
+        terminals
+            .start(1, &codex, Some(&instance.id), None)
+            .unwrap();
+        terminals.start(2, &codex, None, None).unwrap();
+        let homes = [codex.wait_for(0).home, codex.wait_for(1).home];
+        assert!(homes.contains(&instance.paths.home.display().to_string()));
+        assert!(homes.contains(&"unset".to_string()));
+        assert_eq!(instance.running_tabs(), 1);
+        assert_eq!(
+            codex_home(Some(&instance.id)),
+            Some(CodexHome::at(&instance.paths.home))
+        );
+
+        let (server_tx, mut frames) = tokio_mpsc::channel(64);
+        let tabs = [(1, Some(instance.id.as_str())), (2, None)];
+        let events = crate::codex_instances::subscribe();
+        let followed = Followed::start(&terminals, &tabs, events, server_tx);
+        instance.sign_out();
+        assert!(within(Duration::from_secs(12), || {
+            instance.running_tabs() == 0
+        }));
+        assert_eq!(terminals.running(), [2]);
+        let ended = exits(&followed.reported(&mut frames, SOON));
+        assert_eq!(ended.len(), 1);
+        assert_eq!((ended[0].0, ended[0].2.as_str()), (1, SIGNED_OUT_STATUS));
+        followed.stop();
+
+        let refused = |status: &str| {
+            let error = terminals
+                .start(1, &codex, Some(&instance.id), None)
+                .unwrap_err();
+            assert_eq!(crate::launch_status::status_text(&error), status);
+            assert_eq!(terminals.running(), [2]);
+        };
+        refused(SIGNED_OUT_STATUS);
+        instance.sign_in();
+        terminals
+            .start(1, &codex, Some(&instance.id), None)
+            .unwrap();
+        assert_eq!(
+            codex.wait_for(2).home,
+            instance.paths.home.display().to_string()
+        );
+        instance.delete();
+        refused(MISSING_STATUS);
+        assert_eq!(codex.launches(), 3);
+    });
+}
