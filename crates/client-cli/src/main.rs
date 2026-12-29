@@ -251,6 +251,15 @@ enum ConfigAction {
     Path,
 }
 
+/// The WebSocket library writes whole messages to its trace log, and those
+/// carry tokens, names and one-time codes. A broad `RUST_LOG=trace` must not
+/// put them in this process's log.
+fn without_websocket_contents(
+    filter: tracing_subscriber::EnvFilter,
+) -> tracing_subscriber::EnvFilter {
+    filter.add_directive("tungstenite=info".parse().expect("a valid directive"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::try_parse().unwrap_or_else(|err| {
@@ -302,6 +311,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
+                .map(without_websocket_contents)
                 .unwrap_or_else(|_| default_filter.into()),
         )
         // The default `Full` format prints the enclosing span and its fields,
@@ -1450,6 +1460,20 @@ mod tests {
     };
     use crate::config;
     use std::fs;
+
+    #[test]
+    fn a_broad_log_level_does_not_log_websocket_messages() {
+        use tracing::Level;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let filter = super::without_websocket_contents("trace".into());
+        let subscriber = tracing_subscriber::registry().with(filter);
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "apas", Level::TRACE));
+            assert!(!tracing::enabled!(target: "tungstenite::protocol", Level::TRACE));
+            assert!(!tracing::enabled!(target: "tungstenite::protocol", Level::DEBUG));
+            assert!(tracing::enabled!(target: "tungstenite::protocol", Level::WARN));
+        });
+    }
 
     #[test]
     fn summary_adapter_can_be_set_to_omp_and_read_back() {

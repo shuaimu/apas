@@ -2439,6 +2439,31 @@ pub async fn run(
     Ok(())
 }
 
+/// How long a registration goes on waiting after a message that this daemon
+/// cannot read, which may have been the answer to it.
+const UNREADABLE_ANSWER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// A message from the server, or `None` for one that this daemon cannot read,
+/// such as a newer server's. It costs that message and not the connection.
+///
+/// Only the position of the error is logged. The parser's own text quotes
+/// values, and a value can be a name, an email or a key.
+fn read_message(text: &str) -> Option<ServerToDaemon> {
+    match serde_json::from_str(text) {
+        Ok(message) => Some(message),
+        Err(error) => {
+            tracing::warn!(
+                line = error.line(),
+                column = error.column(),
+                category = ?error.classify(),
+                length = text.len(),
+                "skipped a message from the server that this daemon cannot read"
+            );
+            None
+        }
+    }
+}
+
 async fn run_connection(
     server_url: &str,
     token: &str,
@@ -2462,25 +2487,34 @@ async fn run_connection(
         .await?;
 
     // Registration response
+    let mut give_up_at = None;
     let job_owner = loop {
-        match ws_receiver.next().await {
-            Some(Ok(Message::Text(text))) => {
-                let msg: ServerToDaemon = serde_json::from_str(&text)?;
-                match msg {
-                    ServerToDaemon::Registered {
-                        cluster_owner_user_id,
-                        negotiated_capabilities,
-                        ..
-                    } => {
-                        state.note_registration(&negotiated_capabilities);
-                        break cluster_owner_user_id;
-                    }
-                    ServerToDaemon::RegistrationFailed { reason } => {
-                        return Err(anyhow::anyhow!("Registration failed: {}", reason));
-                    }
-                    _ => {}
+        let incoming = match give_up_at {
+            None => ws_receiver.next().await,
+            Some(at) => tokio::time::timeout_at(at, ws_receiver.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("The server's registration answer is not readable"))?,
+        };
+        match incoming {
+            Some(Ok(Message::Text(text))) => match read_message(&text) {
+                Some(ServerToDaemon::Registered {
+                    cluster_owner_user_id,
+                    negotiated_capabilities,
+                    ..
+                }) => {
+                    state.note_registration(&negotiated_capabilities);
+                    break cluster_owner_user_id;
                 }
-            }
+                Some(ServerToDaemon::RegistrationFailed { reason }) => {
+                    return Err(anyhow::anyhow!("Registration failed: {}", reason));
+                }
+                Some(_) => {}
+                None => {
+                    give_up_at.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + UNREADABLE_ANSWER_WAIT
+                    });
+                }
+            },
             Some(Ok(Message::Ping(data))) => {
                 ws_sender.send(Message::Pong(data)).await?;
             }
@@ -2624,7 +2658,9 @@ async fn run_connection(
             incoming = ws_receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let msg: ServerToDaemon = serde_json::from_str(&text)?;
+                        let Some(msg) = read_message(&text) else {
+                            continue;
+                        };
                         match msg {
                             ServerToDaemon::Registered {
                                 negotiated_capabilities,
@@ -2947,6 +2983,10 @@ async fn run_connection(
 }
 
 async fn refresh_usage_limits_cache() {
+    // It asks the providers with this user's own logins, which no test may.
+    if cfg!(test) {
+        return;
+    }
     match crate::usage::refresh_claude_usage_limits().await {
         Ok(_) => tracing::debug!("Refreshed Claude usage limits cache"),
         Err(err) => tracing::debug!("Failed to refresh Claude usage limits cache: {}", err),
@@ -4521,6 +4561,142 @@ mod instance_tests {
             assert!(entry.is_running, "{ending:?}");
             assert_eq!(entry.last_error, None, "{ending:?}");
         }
+    }
+
+    /// The server's side of one connection to `run_connection`.
+    struct ServerSide(
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        Vec<DaemonToServer>,
+    );
+
+    impl ServerSide {
+        async fn send(&mut self, text: String) {
+            self.0.send(Message::Text(text.into())).await.unwrap();
+        }
+
+        async fn say(&mut self, message: &ServerToDaemon) {
+            self.send(serde_json::to_string(message).unwrap()).await;
+        }
+
+        async fn registered(&mut self, capabilities: &[&str]) {
+            self.say(&ServerToDaemon::Registered {
+                machine_id: Uuid::new_v4(),
+                // No job host: it needs a configured one.
+                cluster_owner_user_id: None,
+                negotiated_capabilities: capabilities.iter().map(|name| name.to_string()).collect(),
+            })
+            .await;
+        }
+
+        /// The next message that `wanted` finds something in. The others are
+        /// kept.
+        async fn next<T>(&mut self, wanted: impl Fn(&DaemonToServer) -> Option<T>) -> T {
+            let next = async {
+                loop {
+                    let frame = self.0.next().await.expect("the connection stays").unwrap();
+                    let Message::Text(text) = frame else { continue };
+                    let message: DaemonToServer = serde_json::from_str(&text).unwrap();
+                    let found = wanted(&message);
+                    self.1.push(message);
+                    if let Some(found) = found {
+                        return found;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), next)
+                .await
+                .expect("the daemon answers")
+        }
+
+        /// The message loop itself answers, whatever else is under way.
+        async fn loop_answers(&mut self) {
+            let asked = Uuid::new_v4();
+            self.say(&ServerToDaemon::StopProjectCli {
+                project_id: "proj".into(),
+                request_id: Some(asked),
+            })
+            .await;
+            self.next(|message| match message {
+                DaemonToServer::ProjectRuntimeStopped { request_id, .. } => {
+                    (*request_id == asked).then_some(())
+                }
+                _ => None,
+            })
+            .await;
+        }
+    }
+
+    /// Run one connection of `h`'s daemon against `server`. How it ended, or
+    /// `None` when `server` was done first.
+    async fn connection<F>(
+        h: &mut Harness,
+        server: impl FnOnce(ServerSide) -> F,
+    ) -> Option<Result<()>>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = tokio_tungstenite::accept_async(stream).await.unwrap();
+            server(ServerSide(stream, Vec::new())).await;
+        };
+        tokio::select! {
+            ended = run_connection(
+                &url,
+                "token",
+                &mut h.state,
+                Arc::new(AtomicBool::new(false)),
+                &h.restart_tx,
+                &mut h.restart_rx,
+            ) => Some(ended),
+            () = server => None,
+        }
+    }
+
+    /// A message that this daemon cannot read, whose parse error quotes the
+    /// name in it.
+    fn unreadable() -> String {
+        let text = serde_json::json!({"type": "Team login"}).to_string();
+        let error = serde_json::from_str::<ServerToDaemon>(&text).unwrap_err();
+        assert!(error.to_string().contains("Team login"));
+        text
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_read_costs_neither_the_connection_nor_a_name() {
+        let log = crate::codex_instances::testing::CapturedLog::start();
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        let ended = connection(&mut h, |mut server| async move {
+            server.send(unreadable()).await;
+            server.registered(&[]).await;
+            server.loop_answers().await;
+            for text in [unreadable(), "{\"Team login".into(), String::new()] {
+                server.send(text).await;
+            }
+            server.loop_answers().await;
+        })
+        .await;
+        assert!(ended.is_none(), "{ended:?}");
+        let log = log.text();
+        assert_eq!(log.matches("skipped a message").count(), 4, "{log}");
+        assert!(log.contains("line=1 column="), "{log}");
+        assert!(!log.contains("Team login"), "{log}");
+    }
+
+    /// The message may have been the answer, so the daemon does not wait for
+    /// one for ever.
+    #[tokio::test]
+    async fn a_registration_answer_that_cannot_be_read_is_not_waited_for_without_end() {
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        let ended = connection(&mut h, |mut server| async move {
+            server.send(unreadable()).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+        let error = ended.expect("the daemon gives up").unwrap_err().to_string();
+        assert!(error.contains("not readable"), "{error}");
     }
 
     /// A host whose machine id is configured shares it with every host on its
