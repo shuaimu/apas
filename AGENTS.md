@@ -1195,7 +1195,8 @@ cargo run -p apas
 
 ### Environment Variables
 - `RUST_LOG`: Logging level (e.g., `info`, `debug`). The WebSocket library stays
-  at `info` in the server and the CLI, so that no message is logged whole
+  at `info` in the server and the CLI, so that no message is logged whole. See
+  "What the server logs" under Deployment
 - `NEXT_PUBLIC_WS_URL`: WebSocket URL for web frontend (default: `wss://apas.mpaxos.com`)
 
 ## Deployment
@@ -1302,6 +1303,29 @@ journalctl -u apas-server -f
 journalctl -u apas-web -f
 journalctl -u nginx -f
 ```
+
+**Never run `apas-server --version`, or the binary with any other argument, to
+look at its version.** It ignores its arguments and starts a server. The
+configuration is the file `APAS_CONFIG` names, else `apas-server.toml` or
+`config/apas-server.toml` in the current directory, else
+`/etc/apas/server.toml`. With none of them it creates an empty `data/apas.db` in
+the current directory and listens on port 8080 of every address. In `/opt/apas`
+it finds the production configuration, and it migrates the database and resumes
+interrupted deletions before it notices that the port is taken. A signed-in web
+page shows the server's version.
+
+#### What the server logs
+
+Since 6419c83, live from 14:35:20 UTC on 2026-12-29, the server's log leaves out
+what people and agents write, and secrets. For typed messages, agent output,
+prompts, roles, device codes, share codes, and reset and invitation tokens it
+has ids and byte counts at most. Account emails are still logged. A new log line
+that carries an error or a parsed document must use the helpers in
+`crates/server/src/logging.rs`, because a parser's own error text quotes its
+input. Without SMTP or sendmail, a password reset link can no longer be read
+from the log. **Journal entries from before that time still contain message
+text.** The CLI's older modes (`mode/remote.rs`, `mode/hybrid.rs`) still log raw
+agent output on their own machine.
 
 #### Deploying Updates
 
@@ -1511,7 +1535,7 @@ Every function it had is still there.
   `all_instances: false` (see "A project is open or closed"). Reboot stays
   per machine; its dialog title names the
   machine, and "Reboot to update" and `rebootEffectNote` keep their wording.
-- **Codex logins** (not deployed as of 2026-12-28) is a section of the Machines
+- **Codex logins** (on the web since 2026-12-29) is a section of the Machines
   view with one block per machine: its named logins, whose they are, and Add,
   Rename, Sign in, Sign out and Delete for whoever may use each. Someone who
   has only a project share reaches the same list from the login step of a new
@@ -3719,8 +3743,10 @@ Beside its own Codex login, the `~/.codex` of the user APAS runs as and now
 called **Default**, a machine can keep up to 20 **named Codex instances**: Codex
 homes with a login of their own, usually another person's. A new Codex tab
 starts on the login chosen for it. The web says **Codex logins**. A *project
-instance* is something else: one machine's runtime of a project. **Not deployed**
-as of 2026-12-28. Design record: `openspec/changes/add-named-codex-instances/`.
+instance* is something else: one machine's runtime of a project. **Server and web
+are live since 2026-12-29. A machine offers named logins only after its next
+"Reboot to update"**; none had been rebooted at the rollout. Design record:
+`openspec/changes/add-named-codex-instances/`.
 
 **Storage** is on one machine's local disk, owned by the user APAS runs as:
 
@@ -3884,6 +3910,26 @@ build.
 limits; the OMP extension and autopilot; Codex's shared background server; pane
 hosts from before 26.11.77; an NFS home; a second machine; the `/var/lib/apas`
 root (unit tests only); a Mac (type-checked only); a real phone.
+
+**Rolled out on 2026-12-29** with server and web release `20261229T143044Z` (web
+version 26.12.77, built at 6419c83): the server started at 14:35:20 UTC, the web
+at 14:36:10 UTC. Backups are under `/opt/apas/backups/deploy-20261229T143044Z`.
+To return to the previous release, run `rollback-web.sh` and then
+`rollback-server.sh` in `/opt/apas/releases/20261229T143044Z`; it needs no
+database restore and no reset of the open states.
+
+- The audits were clean. nginx, the dependencies and the database schema did not
+  change.
+- Three daemons and 16 project instances came back within 35 seconds. No project
+  was started, stopped, opened or closed, and zoo-005 kept its daemon and its 26
+  pane hosts.
+- 15 addresses answered `200` without a redirect and 29 referenced assets
+  loaded. `/projects/workers` answered `403` and `/projects/by-remote` `401`,
+  both with JSON.
+- **CLI:** `master` was pushed on 2026-12-29. By the owner's decision no daemon
+  was rebooted.
+- Not checked on the live site: signed-in pages, a terminal attached in a
+  browser, and everything under "Not tested" above.
 
 ## Loop prompt on Codex, Claude and OpenCode tabs
 

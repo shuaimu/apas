@@ -317,8 +317,9 @@ pty. OpenCode has no question interface.
 
 ### More than one Codex login on a machine
 
-> Not released yet as of 2026-12-28. Nobody has tried it with a real OpenAI
-> account so far.
+> Released on the server and the web on 2026-12-29. A machine offers it only
+> after its owner's next **Reboot to update** on the Machines page. Nobody has
+> tried it with a real OpenAI account so far.
 
 A machine has its own Codex login, called **Default**. It can keep further
 **Codex logins** beside it, each with a name, and a new Codex tab can start on
