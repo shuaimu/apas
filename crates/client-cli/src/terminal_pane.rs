@@ -41,6 +41,9 @@ use std::thread;
 use tokio::sync::mpsc as tokio_mpsc;
 use uuid::Uuid;
 
+pub(crate) mod provider_group;
+use provider_group::{Process, ProviderGroup};
+
 /// Registry of live terminal panes, keyed by `pane_id`.
 ///
 /// Separate from the agent panes' `InputChannels` on purpose: agent input
@@ -87,11 +90,11 @@ impl CodexInstanceTab {
     /// Take the lease of a terminal that is ending, with the processes it
     /// stands for. Call it before anything is killed: afterwards an app-server
     /// can no longer be told by its parent. `None` when it was taken already.
-    fn leave(&self, process_group_id: Option<i32>) -> Option<DepartingCodex> {
+    fn leave(&self, group: Option<&ProviderGroup>) -> Option<DepartingCodex> {
         let lease = self.lease.lock().ok()?.take()?;
         Some(DepartingCodex {
             lease,
-            processes: process_group_id.map(CodexProcesses::of),
+            processes: group.cloned().map(CodexProcesses::of),
         })
     }
 }
@@ -128,10 +131,10 @@ impl DepartingCodex {
     }
 
     fn wait_on_a_thread(self, end: bool) {
-        let Some(processes) = self.processes else {
+        let Some(mut processes) = self.processes else {
             return;
         };
-        if !processes.running() {
+        if processes.left() == Left::Nothing {
             return;
         }
         let lease = self.lease;
@@ -141,19 +144,26 @@ impl DepartingCodex {
             .spawn(move || {
                 let started = std::time::Instant::now();
                 let mut signals = [
-                    (CODEX_EXIT_GRACE, CodexSignal::Terminate),
-                    (CODEX_EXIT_GRACE * 2, CodexSignal::Kill),
+                    (CODEX_EXIT_GRACE, libc::SIGTERM),
+                    (CODEX_EXIT_GRACE * 2, libc::SIGKILL),
                 ]
                 .into_iter()
                 .peekable();
-                while processes.running() {
+                loop {
                     let waited = started.elapsed();
-                    if !end && waited >= CODEX_LEFTOVER_WAIT {
-                        break;
-                    }
-                    if end {
-                        if let Some((_, signal)) = signals.next_if(|(after, _)| waited >= *after) {
-                            processes.signal(signal);
+                    match processes.left() {
+                        Left::Nothing => break,
+                        Left::Ours if end => {
+                            if let Some((_, signal)) =
+                                signals.next_if(|(after, _)| waited >= *after)
+                            {
+                                processes.signal(signal);
+                            }
+                        }
+                        Left::Ours | Left::Unproven => {
+                            if waited >= CODEX_LEFTOVER_WAIT {
+                                break;
+                            }
                         }
                     }
                     thread::sleep(CODEX_EXIT_POLL);
@@ -163,100 +173,69 @@ impl DepartingCodex {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CodexSignal {
-    Terminate,
-    Kill,
+/// What remains of a terminal's Codex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Nothing,
+    /// Something has its group's number, and nothing proves whose it is. It is
+    /// never signalled, and never waited for without a limit.
+    Unproven,
+    Ours,
 }
 
 /// One terminal's Codex: its process group and, on Linux, the app-servers the
 /// group launched, which lead groups of their own.
 struct CodexProcesses {
-    group: i32,
-    /// With the start time, so that a reused pid is not mistaken for it.
-    servers: Vec<(i32, u64)>,
+    group: ProviderGroup,
+    servers: Vec<Process>,
 }
 
 impl CodexProcesses {
-    fn of(group: i32) -> Self {
-        #[cfg(target_os = "linux")]
-        let servers = crate::transcript::codex_processes(group, std::path::Path::new("/proc"))
+    fn of(mut group: ProviderGroup) -> Self {
+        let servers = Self::servers_of(group.number());
+        // Asked after they were listed: under a number that is not this
+        // terminal's any more they are another tab's.
+        let ours = group.is_ours();
+        Self {
+            group,
+            servers: if ours { servers } else { Vec::new() },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn servers_of(group: i32) -> Vec<Process> {
+        crate::transcript::codex_processes(group, std::path::Path::new("/proc"))
             .unwrap_or_default()
             .into_iter()
             .filter_map(|pid| i32::try_from(pid).ok())
             // SAFETY: getpgid only reads the process table.
             .filter(|pid| unsafe { libc::getpgid(*pid) } != group)
-            .filter_map(|pid| Some((pid, process_start(pid)?)))
-            .collect();
-        #[cfg(not(target_os = "linux"))]
-        let servers = Vec::new();
-        Self { group, servers }
+            .filter_map(Process::of)
+            .collect()
     }
 
-    fn running(&self) -> bool {
-        self.group_running() || self.running_servers().next().is_some()
+    #[cfg(not(target_os = "linux"))]
+    fn servers_of(_group: i32) -> Vec<Process> {
+        Vec::new()
     }
 
-    #[cfg(unix)]
-    fn group_running(&self) -> bool {
-        // SAFETY: signal 0 only asks whether the group has a member.
-        if self.group <= 1 || unsafe { libc::kill(-self.group, 0) } != 0 {
-            return false;
+    fn left(&mut self) -> Left {
+        let ours = self.group.is_ours();
+        if (ours && self.group.running()) || self.servers.iter().any(|server| server.running()) {
+            Left::Ours
+        } else if !ours && self.group.number_in_use() {
+            Left::Unproven
+        } else {
+            Left::Nothing
         }
-        // A member that exited and waits to be reaped still counts for
-        // kill(2). Where /proc cannot say, the group counts as running.
-        #[cfg(target_os = "linux")]
-        if let Some(members) =
-            crate::transcript::codex_processes(self.group, std::path::Path::new("/proc"))
-        {
-            return members
-                .into_iter()
-                .filter_map(|pid| i32::try_from(pid).ok())
-                .any(|pid| !crate::process_info::exited_unreaped(pid));
+    }
+
+    fn signal(&mut self, signal: libc::c_int) {
+        self.group.signal(signal);
+        for server in &self.servers {
+            server.signal(signal);
         }
-        true
     }
-
-    #[cfg(not(unix))]
-    fn group_running(&self) -> bool {
-        false
-    }
-
-    fn running_servers(&self) -> impl Iterator<Item = i32> + '_ {
-        self.servers
-            .iter()
-            .filter(|(pid, start)| {
-                process_start(*pid) == Some(*start) && !crate::process_info::exited_unreaped(*pid)
-            })
-            .map(|(pid, _)| *pid)
-    }
-
-    fn signal(&self, signal: CodexSignal) {
-        #[cfg(unix)]
-        {
-            let signal = match signal {
-                CodexSignal::Terminate => libc::SIGTERM,
-                CodexSignal::Kill => libc::SIGKILL,
-            };
-            // SAFETY: both were just seen to be this terminal's own.
-            if self.group_running() {
-                unsafe { libc::kill(-self.group, signal) };
-            }
-            for pid in self.running_servers() {
-                unsafe { libc::kill(pid, signal) };
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = signal;
-    }
-}
-
-/// When a process started, in clock ticks since boot (proc_pid_stat(5), field
-/// 22). `None` where `/proc` does not say.
-fn process_start(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, fields) = stat.rsplit_once(") ")?;
-    fields.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// One server-facing terminal runtime. Persistent hosting is attempted for
@@ -467,7 +446,7 @@ impl TerminalRuntimeHandle {
             }
             #[cfg(unix)]
             Self::Hosted(handle) => {
-                let _ = handle.write_command(crate::pane_host::ControllerToHost::Shutdown);
+                let _ = handle.write_command(handle.end_command());
                 crate::pane_host::terminate_tmux_host(&handle.descriptor)
                     .context("removing old terminal host")?;
                 handle.shutting_down.store(true, Ordering::SeqCst);
@@ -506,7 +485,7 @@ impl TerminalRuntimeHandle {
 pub struct HostedTerminalHandle {
     pane_id: u32,
     instance_id: Uuid,
-    process_group_id: Option<i32>,
+    group: Option<ProviderGroup>,
     descriptor: crate::pane_host::RuntimeDescriptor,
     stream: Arc<Mutex<UnixStream>>,
     lifecycle: Arc<Mutex<(TerminalLifecycle, Option<String>)>>,
@@ -725,6 +704,13 @@ impl HostedTerminalHandle {
             anyhow::bail!("pane-host adoption response identity mismatch");
         }
         stream.set_read_timeout(None)?;
+        let group = process_group_id.map(|number| match crate::pane_host::peer_pid(&stream) {
+            // The host has reaped an exited provider, possibly days ago.
+            Some(host) if lifecycle != TerminalLifecycle::Exited => {
+                ProviderGroup::led_by_child_of(host, number)
+            }
+            _ => ProviderGroup::unproven(number),
+        });
         let reader = stream.try_clone()?;
         let lifecycle_state = Arc::new(Mutex::new((lifecycle, status.clone())));
         let runtime_state = Arc::new(Mutex::new(shared::TerminalRuntimeReconciliation {
@@ -737,7 +723,7 @@ impl HostedTerminalHandle {
         let handle = Self {
             pane_id: descriptor.pane_id,
             instance_id,
-            process_group_id,
+            group,
             descriptor,
             stream: Arc::new(Mutex::new(stream)),
             lifecycle: lifecycle_state,
@@ -775,7 +761,7 @@ impl HostedTerminalHandle {
         let descriptor = self.descriptor.clone();
         let host_probe = self.host_probe.clone();
         let codex_instance = self.codex_instance.clone();
-        let process_group_id = self.process_group_id;
+        let group = self.group.clone();
         let initial_runtime = runtime
             .lock()
             .map(|value| value.clone())
@@ -818,7 +804,7 @@ impl HostedTerminalHandle {
                             *state = (next, status.clone());
                         }
                         if next == TerminalLifecycle::Exited {
-                            if let Some(codex) = departing(&codex_instance, process_group_id) {
+                            if let Some(codex) = departing(&codex_instance, group.as_ref()) {
                                 codex.exited();
                             }
                         }
@@ -888,7 +874,7 @@ impl HostedTerminalHandle {
                                 );
                                 // Its Codex lost its terminal and has no
                                 // owner left that would end it.
-                                if let Some(codex) = departing(&codex_instance, process_group_id) {
+                                if let Some(codex) = departing(&codex_instance, group.as_ref()) {
                                     codex.ended();
                                 }
                                 (
@@ -965,7 +951,7 @@ impl HostedTerminalHandle {
     }
 
     pub fn process_group_id(&self) -> Option<i32> {
-        self.process_group_id
+        self.group.as_ref().map(ProviderGroup::number)
     }
 
     pub fn state_message(&self, session_id: Uuid) -> CliToServer {
@@ -987,12 +973,25 @@ impl HostedTerminalHandle {
         self.write_command(crate::pane_host::ControllerToHost::Detach { reboot: true })
     }
 
+    /// What asks the host to end its provider.
+    fn end_command(&self) -> crate::pane_host::ControllerToHost {
+        let exited = self
+            .lifecycle
+            .lock()
+            .is_ok_and(|state| state.0 == TerminalLifecycle::Exited);
+        if exited {
+            crate::pane_host::ControllerToHost::EndExited
+        } else {
+            crate::pane_host::ControllerToHost::Shutdown
+        }
+    }
+
     pub fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        let codex = departing(&self.codex_instance, self.process_group_id);
-        let _ = self.write_command(crate::pane_host::ControllerToHost::Shutdown);
+        let codex = departing(&self.codex_instance, self.group.as_ref());
+        let _ = self.write_command(self.end_command());
         if let Err(error) = crate::pane_host::terminate_tmux_host(&self.descriptor) {
             tracing::warn!(pane_id = self.pane_id, %error, "failed to clean pane-host tmux session");
         }
@@ -1005,9 +1004,9 @@ impl HostedTerminalHandle {
 /// See [`CodexInstanceTab::leave`]. `None` for a terminal on no instance.
 fn departing(
     codex_instance: &Option<CodexInstanceTab>,
-    process_group_id: Option<i32>,
+    group: Option<&ProviderGroup>,
 ) -> Option<DepartingCodex> {
-    codex_instance.as_ref()?.leave(process_group_id)
+    codex_instance.as_ref()?.leave(group)
 }
 
 /// Bytes pulled from the pty per read. Large enough that a TUI redraw
@@ -1249,6 +1248,7 @@ pub struct TerminalHandle {
     /// Retained after the reader exits so a later reconnect can report a
     /// dead provider even though no browser saw the live exit event.
     lifecycle: Arc<Mutex<(TerminalLifecycle, Option<String>)>>,
+    group: Option<ProviderGroup>,
     codex_instance: Option<CodexInstanceTab>,
 }
 
@@ -1345,6 +1345,11 @@ impl TerminalHandle {
             .take_writer()
             .context("failed to take pty writer")?;
 
+        // Before the reader starts, which reaps the child.
+        let group = child
+            .process_id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .map(|pid| ProviderGroup::led_by_child_of(std::process::id() as i32, pid));
         let handle = Self {
             pane_id,
             instance_id: Uuid::new_v4(),
@@ -1355,6 +1360,7 @@ impl TerminalHandle {
             shutting_down: Arc::new(AtomicBool::new(false)),
             last_size: Arc::new(Mutex::new((DEFAULT_COLS, DEFAULT_ROWS))),
             lifecycle: Arc::new(Mutex::new((TerminalLifecycle::Running, None))),
+            group,
             codex_instance,
         };
 
@@ -1389,7 +1395,7 @@ impl TerminalHandle {
         let lifecycle = Arc::clone(&self.lifecycle);
         let instance_id = self.instance_id;
         let codex_instance = self.codex_instance.clone();
-        let process_group_id = self.process_group_id();
+        let group = self.group.clone();
 
         thread::Builder::new()
             .name(format!("apas-term-{pane_id}"))
@@ -1450,7 +1456,7 @@ impl TerminalHandle {
                 if let Ok(mut state) = lifecycle.lock() {
                     *state = (TerminalLifecycle::Exited, status.clone());
                 }
-                if let Some(codex) = departing(&codex_instance, process_group_id) {
+                if let Some(codex) = departing(&codex_instance, group.as_ref()) {
                     codex.exited();
                 }
 
@@ -1575,10 +1581,9 @@ impl TerminalHandle {
     /// being torn down, so the web has nothing to act on.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
-        let codex = departing(&self.codex_instance, self.process_group_id());
+        let codex = departing(&self.codex_instance, self.group.as_ref());
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+            provider_group::end_child(child.as_mut());
         }
         if let Some(codex) = codex {
             codex.ended();
@@ -2110,7 +2115,7 @@ mod tests {
         }));
         for pid in [member, server] {
             assert!(
-                process_start(pid).is_none() || crate::process_info::exited_unreaped(pid),
+                Process::of(pid).is_none_or(|process| !process.running()),
                 "{pid} outlived the lease"
             );
         }
@@ -2149,6 +2154,143 @@ mod tests {
         assert!(!counted_out.load(Ordering::SeqCst));
         next.leave(None).unwrap().ended();
         assert!(counted_out.load(Ordering::SeqCst));
+    }
+
+    /// A terminal on an instance, attached to a pane host that is no more than
+    /// a socket: it says that its provider leads `group`, and notes what it is
+    /// told.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::type_complexity)]
+    fn on_a_host_saying(
+        lifecycle: TerminalLifecycle,
+        group: i32,
+    ) -> (
+        HostedTerminalHandle,
+        Arc<AtomicBool>,
+        thread::JoinHandle<Vec<crate::pane_host::ControllerToHost>>,
+    ) {
+        use crate::pane_host::{self, HostToController};
+        let runtime = tempfile::tempdir().unwrap();
+        let (stream, mut host) = UnixStream::pair().unwrap();
+        let descriptor = pane_host::RuntimeDescriptor {
+            protocol_version: pane_host::HOST_PROTOCOL_VERSION,
+            project_id: Uuid::new_v4(),
+            pane_id: 7,
+            runtime_id: Uuid::new_v4(),
+            instance_id: Uuid::new_v4(),
+            owner_uid: unsafe { libc::getuid() },
+            controller_generation: 1,
+            controller_id: None,
+            session_name: "ph_7_no_such_session".to_string(),
+            socket_path: runtime.path().join("c.sock"),
+            credential_path: runtime.path().join("credential"),
+            created_at_unix_ms: 0,
+            codex_instance: None,
+        };
+        pane_host::write_frame(
+            &mut host,
+            &HostToController::Adopted {
+                protocol_version: pane_host::HOST_PROTOCOL_VERSION,
+                runtime_id: descriptor.runtime_id,
+                instance_id: descriptor.instance_id,
+                provider_pid: u32::try_from(group).ok(),
+                process_group_id: Some(group),
+                lifecycle,
+                status: None,
+                oldest_seq: 0,
+                current_seq: 0,
+                truncated: false,
+                controller_generation: 1,
+            },
+        )
+        .unwrap();
+        let told = thread::spawn(move || {
+            std::iter::from_fn(|| pane_host::read_frame(&mut host).ok())
+                .take(1)
+                .collect()
+        });
+        let counted_out = Arc::new(AtomicBool::new(false));
+        let tab = CodexInstanceTab::new("0123456789ab", Box::new(CountedOut(counted_out.clone())));
+        let (tx, _rx) = tokio_mpsc::channel(64);
+        let project = descriptor.project_id;
+        let handle =
+            HostedTerminalHandle::finish_attach(stream, descriptor, project, Some(tab), tx, true)
+                .unwrap();
+        (handle, counted_out, told)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn in_a_runtime_dir_of_its_own(run: impl FnOnce()) {
+        let _env = crate::project::test_support::env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let before = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", root.path());
+        run();
+        match before {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+
+    /// The number of a provider that exited days ago can belong to another
+    /// tab's agent by now, app-server included. So can a number whose process
+    /// the pane host did not start, whatever the host says.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ending_a_terminal_never_ends_a_process_group_it_did_not_start() {
+        use provider_group::tests::Bystander;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app-server"),
+            "echo $$ > server\nwhile :; do sleep 0.1; done\n",
+        )
+        .unwrap();
+        let agent = Bystander::started_here(&format!(
+            "cd '{}'; (exec setsid bash -c 'exec -a codex sh app-server') & wait",
+            dir.path().display()
+        ));
+        let server = Process::of(written_pid(&dir.path().join("server"))).unwrap();
+        let elsewhere = Bystander::started_by_another();
+
+        let (exited, exited_counted_out, exited_told) =
+            on_a_host_saying(TerminalLifecycle::Exited, agent.pid());
+        let (running, running_counted_out, running_told) =
+            on_a_host_saying(TerminalLifecycle::Running, elsewhere.pid());
+        in_a_runtime_dir_of_its_own(|| {
+            exited.shutdown();
+            running.shutdown();
+        });
+
+        // Longer than the grace before the last signal, and a sign-out waits
+        // 15 seconds.
+        let counted_out = within(std::time::Duration::from_secs(13), || {
+            exited_counted_out.load(Ordering::SeqCst) && running_counted_out.load(Ordering::SeqCst)
+        });
+        let untouched = agent.runs() && server.running() && elsewhere.runs();
+        server.signal(libc::SIGKILL);
+        assert!(untouched, "somebody else's agent was ended");
+        assert!(counted_out, "the tab still counts");
+        use crate::pane_host::ControllerToHost::{EndExited, Shutdown};
+        // An older host signals the number itself on `Shutdown`.
+        assert!(matches!(exited_told.join().unwrap()[..], [EndExited]));
+        assert!(matches!(running_told.join().unwrap()[..], [Shutdown]));
+    }
+
+    /// The pane host is killed before it has ended a provider that ignores the
+    /// first signals.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_provider_that_outlives_its_pane_host_is_ended() {
+        use provider_group::tests::Bystander;
+        let provider = Bystander::started_here("trap '' HUP TERM; while :; do sleep 0.1; done");
+        let (handle, counted_out, _told) =
+            on_a_host_saying(TerminalLifecycle::Running, provider.pid());
+        in_a_runtime_dir_of_its_own(|| handle.shutdown());
+        assert!(!counted_out.load(Ordering::SeqCst), "it still runs");
+        assert!(within(std::time::Duration::from_secs(12), || {
+            counted_out.load(Ordering::SeqCst)
+        }));
+        assert!(!provider.runs(), "it outlived the lease");
     }
 
     /// A daemon reboot: the pane host keeps the process, and the next daemon
@@ -2255,7 +2397,7 @@ mod tests {
         let handle = HostedTerminalHandle::adopt_existing(pane_id, project, Some(tab), tx)
             .unwrap()
             .expect("it is still running");
-        assert_eq!(handle.process_group_id, process_group_id);
+        assert_eq!(handle.process_group_id(), process_group_id);
         let handle = TerminalRuntimeHandle::Hosted(handle);
         assert_eq!(handle.codex_instance(), Some(id));
         assert!(!counted_out.load(Ordering::SeqCst));
@@ -2295,12 +2437,12 @@ mod tests {
             );
         }
 
+        let codex = Process::of(process_group_id.unwrap()).unwrap();
         handle.shutdown();
-        let group = process_group_id.unwrap();
         let ended = within(std::time::Duration::from_secs(12), || {
             counted_out.load(Ordering::SeqCst)
         });
-        let running = CodexProcesses::of(group).running();
+        let running = codex.running();
         let _ = tmux(&["-L", &server, "kill-server"]);
         let _ = host.join();
         match previous_runtime {
@@ -2441,7 +2583,7 @@ mod tests {
         let handle = HostedTerminalHandle {
             pane_id: 920,
             instance_id,
-            process_group_id: None,
+            group: None,
             descriptor: crate::pane_host::RuntimeDescriptor {
                 protocol_version: crate::pane_host::HOST_PROTOCOL_VERSION,
                 project_id: session_id,
@@ -2512,7 +2654,7 @@ mod tests {
             let handle = HostedTerminalHandle {
                 pane_id: 920,
                 instance_id,
-                process_group_id: None,
+                group: None,
                 descriptor,
                 stream: Arc::new(Mutex::new(controller)),
                 lifecycle: lifecycle.clone(),
@@ -2608,7 +2750,7 @@ mod tests {
             let handle = HostedTerminalHandle {
                 pane_id: 41,
                 instance_id,
-                process_group_id: None,
+                group: None,
                 descriptor,
                 stream: Arc::new(Mutex::new(controller)),
                 lifecycle: lifecycle.clone(),
