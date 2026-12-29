@@ -40,15 +40,15 @@ If a part needs a change in another part's file, ask that part's agent for it.
 
 ## 3. CLI: instances on the machine
 
-- [ ] 3.1 Storage of Decision 1: root selection, private directories, canonical root, `instances.json` under its lock, `config.toml`, leftovers of a delete. Move the local-disk test from `app_host.rs` to `host_storage.rs` and use it in both
-- [ ] 3.2 Add, rename, delete, with the limit and the name rules. Remember the last 100 request ids and answer a repeated one with its first answer
-- [ ] 3.3 `codex_instances/app_server.rs`: a small stdio client for a private `codex app-server` (Decision 7), with time limits and an end to the whole process group. Resolve the program as a Codex tab launch does. This is the only file that knows Codex's message names
-- [ ] 3.4 Sign-in, cancel and `account/read`. The code stays in memory. Codex's error text is cut to 200 characters without control characters
-- [ ] 3.5 `begin_launch`, `TabLease`, `is_usable`, `paths`, `subscribe`; sign-out and delete in the order of Decision 7
-- [ ] 3.6 The 5-second check for `auth.json`, by existence only, and an unknown person for a login APAS did not create
-- [ ] 3.7 `usage.rs`: the Codex limits for a given login file with no environment overrides, cached in `<id>/usage.json`. Refresh with the existing timer, only for instances with a running tab, and once after a sign-in. The Default path does not change
-- [ ] 3.8 `mode/daemon.rs`: advertise the capability in `ClaimMode::Instances` only; send a report after each registration and on change, at most once a second, only when the server echoed it; handle `ServerToDaemon::CodexInstance` away from the message loop, so that a slow sign-in delays no heartbeat
-- [ ] 3.9 Tests with a stand-in `codex` script: a sign-in that succeeds, fails, expires, is cancelled, returns a foreign link, or meets a Codex without the method; sign-out with a tab that ends late; a login that Codex leaves behind and one that cannot be removed; a network home refused; a symlinked or open directory refused; a daemon restart during a sign-in; no code or token in the captured log
+- [x] 3.1 Storage of Decision 1: root selection, private directories, canonical root, `instances.json` under its lock, `config.toml`, leftovers of a delete. Move the local-disk test from `app_host.rs` to `host_storage.rs` and use it in both
+- [x] 3.2 Add, rename, delete, with the limit and the name rules. Remember the last 100 request ids and answer a repeated one with its first answer
+- [x] 3.3 `codex_instances/app_server.rs`: a small stdio client for a private `codex app-server` (Decision 7), with time limits and an end to the whole process group. Resolve the program as a Codex tab launch does. This is the only file that knows Codex's message names
+- [x] 3.4 Sign-in, cancel and `account/read`. The code stays in memory. Codex's error text is cut to 200 characters without control characters
+- [x] 3.5 `begin_launch`, `TabLease`, `is_usable`, `paths`, `subscribe`; sign-out and delete in the order of Decision 7
+- [x] 3.6 The 5-second check for `auth.json`, by existence only, and an unknown person for a login APAS did not create
+- [x] 3.7 `usage.rs`: the Codex limits for a given login file with no environment overrides, cached in `<id>/usage.json`. Refresh with the existing timer, only for instances with a running tab, and once after a sign-in. The Default path does not change
+- [x] 3.8 `mode/daemon.rs`: advertise the capability in `ClaimMode::Instances` only; send a report after each registration and on change, at most once a second, only when the server echoed it; handle `ServerToDaemon::CodexInstance` away from the message loop, so that a slow sign-in delays no heartbeat
+- [x] 3.9 Tests with a stand-in `codex` script: a sign-in that succeeds, fails, expires, is cancelled, returns a foreign link, or meets a Codex without the method; sign-out with a tab that ends late; a login that Codex leaves behind and one that cannot be removed; a network home refused; a symlinked or open directory refused; a daemon restart during a sign-in; no code or token in the captured log
 
 ## 4. CLI: tabs on an instance
 
