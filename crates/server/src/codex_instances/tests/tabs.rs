@@ -96,7 +96,7 @@ async fn started(
     (cli, frames)
 }
 
-fn tab(pane_id: u32, machine: Uuid, codex_instance: Option<&str>) -> PaneConfig {
+pub(super) fn tab(pane_id: u32, machine: Uuid, codex_instance: Option<&str>) -> PaneConfig {
     let mut pane = PaneConfig::defaults().remove(0);
     pane.pane_id = pane_id;
     pane.provider = Provider::Codex;

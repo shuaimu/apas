@@ -364,9 +364,17 @@ On a phone the browser often drops its connection while the person is on OpenAI'
 | OpenAI's link and the one-time code while a sign-in is under way. In memory, sent to that person only | The person's ChatGPT password or second factor. They are typed on OpenAI's page |
 | The terminal bytes of every tab, as today. They are kept in memory and can contain what Codex prints, such as the email in `/status` | |
 
-A one-time code lets nobody sign in as the person. But whoever controls the server or the machine could show a code from *their own* sign-in and so receive the person's login. The person has to trust both, and the machine will hold the login anyway.
+A one-time code lets nobody sign in as the person. But whoever can show a person a code from *their own* sign-in receives that person's login. Any account can run a changed daemon and add anyone to its cluster by email, so **the server believes nothing a daemon says about people by itself**:
 
-**Logs:** no log line contains a frame of this family, a name, an email, a code or a link; ids only. **Audit:** one row for each accepted add, rename, delete, sign-in start, completed sign-in, sign-out and automatic sign-out, with target type `cluster`, the machine owner as target, and `machine_id`, `instance_id` and for a sign-in the notice version. No name and no email, because the system administrator reads audit rows and may have no access to the machine.
+- A sign-in is shown as a person's own, with its code, only when this server passed on that person's request for that instance and the daemon did not refuse it, for at most 20 minutes. Any other sign-in is shown as somebody else's, without its code, and the server asks the machine to cancel it.
+- A login is a person's when it completes such a request. In the first report after a server start it is also theirs if they have access to the machine now. Otherwise nobody is named as its person: no email and no audit row. If they have no access, the server still asks for the sign-out.
+- A failure text is shown to a person only for a request of their own.
+
+A server restart forgets the requests. A sign-in under way is then cancelled, and the person starts again. What remains is a person who starts a sign-in on a machine themselves: that machine can show them any code, and it will hold their login anyway. The same is true of the server.
+
+**Text from a daemon is bounded** when a report is accepted: names at 40 characters, reasons and failures at 500, account labels and limit texts at 254. A code is not shown at all if its link is not OpenAI's or is longer than 200 characters, if it has more than 32 characters, or if its expiry is not a time.
+
+**Logs:** no log line contains a frame of this family, a name, an email, a code or a link; ids only. The WebSocket library writes whole messages at trace level, so the server and the CLI cap it at info whatever `RUST_LOG` says. **Audit:** one row for each accepted add, rename, delete, sign-in start, completed sign-in, sign-out and automatic sign-out, with target type `cluster`, the machine owner as target, and `machine_id`, `instance_id` and for a sign-in the notice version. No name and no email, because the system administrator reads audit rows and may have no access to the machine.
 
 ### 10. When access ends, and other changes underneath
 
@@ -374,6 +382,7 @@ A one-time code lets nobody sign in as the person. But whoever controls the serv
 | --- | --- |
 | A project share or a cluster membership ends, or loses this machine | The person's view of the machine is cleared at once. Their tab requests are refused as today. If one of the logins is theirs, APAS signs it out, and their sign-in under way is cancelled |
 | Their account is suspended | The same. APAS does not delete accounts |
+| The project that gives them access is suspended | The same, unless they have another route to the machine |
 | The machine is offline then | Signed out when it next registers, from its first report |
 | The machine goes offline | The list stays, marked offline. Changes are refused: "`<host>` is offline. Nothing was changed." |
 | The machine's owner is suspended | Their daemon can no longer register, so no one can use it through APAS. The logins stay on its disk. A person ends theirs at OpenAI |
@@ -383,7 +392,17 @@ A one-time code lets nobody sign in as the person. But whoever controls the serv
 
 **Why sign out automatically.** Without it, the person loses the controls at the moment their quota becomes available to people they no longer work with.
 
-The test for it is wider than `codex_access`, so that nobody is signed out by a passing state: the person keeps their login while they own the machine, are an active member who may use it, or have a role in any project that the machine's owner owns. A suspended project counts. A database error changes nothing. The check runs where access changes and at every daemon report. Its command has `requested_by: None`.
+The test for it matches the notice: a login ends when the person has no route left to *that machine*. They keep it while they own the machine, are an active member who may use it, or have a role in an active project of the machine's owner that is on this machine. A project on another machine of the same owner does not count, and neither does a suspended one, because nobody reaches a machine through it.
+
+A project is on the machine, whether it runs or not, when one of these holds:
+
+- the machine's daemon lists it. A daemon lists every project registered there, also stopped ones, and the server keeps the last list while the machine is offline;
+- the daemon listed it within the last hour. A daemon that could not read its registry lists too little for a moment;
+- an instance of it is attached from this machine, or one of its saved tabs belongs to this machine. A roster that cannot be read counts as such a tab.
+
+On a shared home a daemon also lists the projects of the other machines there. That can only keep a login, never end one. A machine or project that is stopped or offline, and a database error, change nothing. The check runs where access changes, before anything in that request that can fail, and at every daemon report. When a project leaves the machine, the login therefore ends at the first report after the hour. Reports repeat about every 11 minutes.
+
+The command has `requested_by: None`. A daemon that answers "already signed out" or "no sign-in is under way" has nothing left to end, so the server does not ask it again. Any other refusal is logged and asked again after ten minutes. While an instance's state is `Unknown` the daemon names nobody; the server remembers who signed in last, so the login still ends with their access.
 
 ### 11. Older versions
 

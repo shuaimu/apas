@@ -11,17 +11,21 @@
 //! Views, requests and reports can carry a name, an email or a one-time code.
 //! Log lines and audit rows here carry ids only.
 
+use crate::open_state::TabOwners;
 use crate::routes::ws_web::machine_label;
 use crate::session::codex_instances::{
-    CodexLoginEnd, CodexMachineState, CodexRequestOrigin, CodexRequester, CodexViewDelivery,
+    CodexLoginEnd, CodexMachineState, CodexRequest, CodexRequestOrigin, CodexRequester,
+    CodexViewDelivery,
 };
+use crate::session::codex_people::NOBODY;
 use crate::session::instances::PaneOwner;
 use crate::state::AppState;
 use shared::{
-    is_codex_instance_id, normalize_codex_instance_name, CodexInstanceAction, CodexInstanceReport,
-    CodexInstanceView, CodexInstancesView, CodexMachineReport, CodexSignInState, CodexSigningIn,
-    ServerToWeb, WebToServer, CODEX_INSTANCES_CAPABILITY, CODEX_INSTANCES_MAX,
-    CODEX_SIGN_IN_NOTICE_VERSION, CODEX_VERIFICATION_URL_PREFIX,
+    is_codex_instance_id, normalize_codex_instance_name, CodexDeviceCode, CodexInstanceAction,
+    CodexInstanceReport, CodexInstanceView, CodexInstancesView, CodexMachineReport,
+    CodexSignInState, CodexSigningIn, ServerToWeb, WebToServer, CODEX_INSTANCES_CAPABILITY,
+    CODEX_INSTANCES_MAX, CODEX_INSTANCE_NAME_MAX_CHARS, CODEX_SIGN_IN_NOTICE_VERSION,
+    CODEX_VERIFICATION_URL_PREFIX,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -34,6 +38,10 @@ pub(crate) const RECEIPT_WAIT: Duration = Duration::from_secs(20);
 /// machine that does not exist.
 pub(crate) const NO_ACCESS: &str = "You cannot use Codex instances on this machine.";
 pub(crate) const NOTICE_CHANGED: &str = "Reload the page to read the current sign-in notice.";
+/// The two answers that say there is nothing left to end. The daemon gives
+/// the same ones.
+const ALREADY_SIGNED_OUT: &str = "This Codex login is already signed out.";
+const NO_SIGN_IN: &str = "No sign-in to this Codex login is under way.";
 /// Shown for an existing tab. The CLI shows the same two texts.
 pub(crate) const TAB_SIGNED_OUT: &str =
     "This tab's Codex instance is signed out. Sign in to it, then reboot this tab's agent.";
@@ -269,7 +277,7 @@ fn refusal(
             }
             CodexInstanceAction::CancelSignIn { instance_id } => {
                 let Some(pending) = &find(instance_id)?.pending else {
-                    return Err("No sign-in to this Codex login is under way.".into());
+                    return Err(NO_SIGN_IN.into());
                 };
                 if !may_cancel(access, user_id, pending.requested_by) {
                     return Err(
@@ -281,7 +289,7 @@ fn refusal(
             CodexInstanceAction::SignOut { instance_id } => {
                 let instance = find(instance_id)?;
                 if instance.state == CodexSignInState::SignedOut {
-                    return Err("This Codex login is already signed out.".into());
+                    return Err(ALREADY_SIGNED_OUT.into());
                 }
                 if !may_sign_out(access, user_id, instance.signed_in_by) {
                     return Err(
@@ -727,44 +735,89 @@ async fn decide_change(
 // What a daemon sends
 // ---------------------------------------------------------------------------
 
-/// The report as it is kept: at most [`CODEX_INSTANCES_MAX`] instances, each
-/// with a valid id of its own, and no code whose link leads anywhere but
-/// OpenAI's sign-in host. Such a sign-in stays, without a code, so that it can
-/// be cancelled.
-fn accepted_report(machine_id: Uuid, mut report: CodexMachineReport) -> CodexMachineReport {
+/// The most characters kept of what a daemon says in a sentence, and of
+/// anything else it names. The second holds the longest email address.
+const SENTENCE_MAX_CHARS: usize = 500;
+const LABEL_MAX_CHARS: usize = 254;
+/// A longer code or link is no code to type and no page to open.
+const USER_CODE_MAX_CHARS: usize = 32;
+const LINK_MAX_CHARS: usize = 200;
+
+fn cut(text: &mut String, most: usize) {
+    if let Some((end, _)) = text.char_indices().nth(most) {
+        text.truncate(end);
+    }
+}
+
+fn is_time(text: &str) -> bool {
+    text.len() <= 40 && chrono::DateTime::parse_from_rfc3339(text).is_ok()
+}
+
+fn is_usable_code(code: &CodexDeviceCode) -> bool {
+    code.verification_url
+        .starts_with(CODEX_VERIFICATION_URL_PREFIX)
+        && code.verification_url.chars().count() <= LINK_MAX_CHARS
+        && (1..=USER_CODE_MAX_CHARS).contains(&code.user_code.chars().count())
+        && is_time(&code.expires_at)
+}
+
+/// The report as it may be kept: at most [`CODEX_INSTANCES_MAX`] instances,
+/// each with a valid id of its own, no text longer than a real one can be, and
+/// no code whose link leads anywhere but OpenAI's sign-in host. Such a sign-in
+/// stays, without a code, so that it can be cancelled. Who is named in it is
+/// checked when it is stored.
+fn bounded_report(machine_id: Uuid, mut report: CodexMachineReport) -> CodexMachineReport {
     let mut seen = HashSet::new();
     report.instances.retain(|instance| {
         is_codex_instance_id(&instance.instance_id) && seen.insert(instance.instance_id.clone())
     });
     report.instances.truncate(CODEX_INSTANCES_MAX);
+    if let Some(reason) = &mut report.unavailable_reason {
+        cut(reason, SENTENCE_MAX_CHARS);
+    }
     for instance in &mut report.instances {
-        let Some(pending) = &mut instance.pending else {
-            continue;
-        };
-        if pending.code.as_ref().is_some_and(|code| {
-            !code
-                .verification_url
-                .starts_with(CODEX_VERIFICATION_URL_PREFIX)
-        }) {
-            tracing::warn!(%machine_id, instance_id = %instance.instance_id, "dropped a Codex sign-in code whose link is not OpenAI's");
-            pending.code = None;
+        cut(&mut instance.name, CODEX_INSTANCE_NAME_MAX_CHARS);
+        instance.signed_in_at.take_if(|at| !is_time(at));
+        if let Some(failure) = &mut instance.failure {
+            cut(&mut failure.message, SENTENCE_MAX_CHARS);
+        }
+        let account = instance.account.as_mut();
+        let limits = instance.limits.as_mut();
+        let labels = account
+            .into_iter()
+            .flat_map(|account| [&mut account.email, &mut account.plan])
+            .chain(limits.into_iter().flat_map(|limits| {
+                let windows = [&mut limits.five_hour, &mut limits.seven_day];
+                let resets = windows
+                    .into_iter()
+                    .flatten()
+                    .map(|window| &mut window.resets_at);
+                if let Some(limited) = &mut limits.usage_limited {
+                    cut(&mut limited.window, LABEL_MAX_CHARS);
+                }
+                let limited = limits.usage_limited.as_mut();
+                resets.chain([&mut limits.fetched_at]).chain(
+                    limited
+                        .into_iter()
+                        .flat_map(|limited| [&mut limited.resets_at, &mut limited.model]),
+                )
+            }));
+        for label in labels.flatten() {
+            cut(label, LABEL_MAX_CHARS);
+        }
+        if let Some(pending) = &mut instance.pending {
+            if pending.code.take_if(|code| !is_usable_code(code)).is_some() {
+                tracing::warn!(%machine_id, instance_id = %instance.instance_id, "dropped a Codex sign-in code that is malformed or whose link is not OpenAI's");
+            }
         }
     }
     report
 }
 
-/// Who signed in to an instance and when, if it is signed in and that is known.
-fn known_login(instance: &CodexInstanceReport) -> Option<(Uuid, Option<&str>)> {
-    (instance.state == CodexSignInState::SignedIn)
-        .then_some(instance.signed_in_by)
-        .flatten()
-        .map(|person| (person, instance.signed_in_at.as_deref()))
-}
-
 /// `CodexInstances`: the whole list of `machine_id`, from a daemon registered
-/// under `account`. It replaces the last one, ends the
-/// logins of people who lost access meanwhile, and is shown to everyone who
-/// may see it.
+/// under `account`. It replaces the last one, ends the logins of people who
+/// lost access meanwhile, and is shown to everyone who may see it. Whom it
+/// names is believed as `session/codex_people.rs` says.
 pub(crate) async fn reported(
     state: &AppState,
     machine_id: Uuid,
@@ -778,38 +831,34 @@ pub(crate) async fn reported(
         tracing::debug!(%machine_id, "ignoring Codex instances from a daemon that did not negotiate them");
         return;
     }
-    let report = accepted_report(machine_id, report);
-    let previous = state
+    let report = bounded_report(machine_id, report);
+    let mut access = HashMap::new();
+    for person in state
         .sessions
-        .store_codex_report(machine_id, account, report.clone());
-    // A sign-in completed: this login was not in the report before. The first
-    // report after a server restart shows logins of any age, so it records
-    // none.
-    if let Some(previous) = previous {
-        for instance in &report.instances {
-            let Some(login) = known_login(instance) else {
-                continue;
-            };
-            let before = previous
-                .instances
-                .iter()
-                .find(|before| before.instance_id == instance.instance_id)
-                .and_then(known_login);
-            if before == Some(login) {
-                continue;
+        .codex_people_to_check(&machine_id, account, &report)
+    {
+        match keeps_login(state, person, machine_id, account).await {
+            Ok(keeps) => {
+                access.insert(person, keeps);
             }
-            audit(
-                state,
-                account,
-                login.0,
-                "codex_instance_signed_in",
-                serde_json::json!({
-                    "machine_id": machine_id,
-                    "instance_id": instance.instance_id,
-                }),
-            )
-            .await;
+            // Asked again at the next report.
+            Err(error) => {
+                tracing::warn!(%machine_id, user_id = %person, %error, "could not check the access behind a Codex login")
+            }
         }
+    }
+    for (instance_id, person) in state
+        .sessions
+        .store_codex_report(machine_id, account, report, &access)
+    {
+        audit(
+            state,
+            account,
+            person,
+            "codex_instance_signed_in",
+            serde_json::json!({ "machine_id": machine_id, "instance_id": instance_id }),
+        )
+        .await;
     }
     end_lost_logins(state, machine_id, None).await;
     machine_changed(state, machine_id).await;
@@ -822,10 +871,14 @@ pub(crate) async fn answered(
     machine_id: Uuid,
     id: &str,
     accepted: bool,
-    reason: Option<String>,
+    mut reason: Option<String>,
     instance_id: Option<String>,
 ) {
-    let Some((request, waiting)) = state.sessions.take_codex_request(&machine_id, id) else {
+    if let Some(reason) = &mut reason {
+        cut(reason, SENTENCE_MAX_CHARS);
+    }
+    let Some((request, waiting)) = state.sessions.take_codex_request(&machine_id, id, accepted)
+    else {
         tracing::debug!(%machine_id, "nothing is waiting for this Codex instance answer");
         return;
     };
@@ -837,15 +890,13 @@ pub(crate) async fn answered(
                 machine_id,
                 request_id: requester.request_id.clone(),
                 accepted,
-                reason,
+                reason: reason.clone(),
                 instance_id: instance_id.clone(),
             },
         );
     }
     if !accepted {
-        if let CodexRequestOrigin::AccessEnded { person } = &request.origin {
-            tracing::warn!(%machine_id, user_id = %person, "a machine refused to end the Codex login of a person who lost access");
-        }
+        end_refused(state, machine_id, &request, reason.as_deref());
         return;
     }
     let (action, instance_id, notice) = match request.action {
@@ -879,13 +930,51 @@ pub(crate) async fn answered(
     // it was.
     let actor = match request.origin {
         CodexRequestOrigin::Person(requester) => requester.user_id,
-        CodexRequestOrigin::AccessEnded { person } => {
+        CodexRequestOrigin::AccessEnded { person, known } => {
+            let new = instance_id.as_deref().is_none_or(|instance_id| {
+                state
+                    .sessions
+                    .record_codex_sign_out(&machine_id, instance_id, person)
+            });
+            if !new {
+                return;
+            }
             details["source"] = "access_ended".into();
-            details["user_id"] = person.to_string().into();
+            if known {
+                details["user_id"] = person.to_string().into();
+            }
             request.owner
         }
+        // It only ever cancels a sign-in.
+        CodexRequestOrigin::NotAsked => return,
     };
     audit(state, request.owner, actor, action, details).await;
+}
+
+/// A machine did not do what the server itself asked for. When nothing was
+/// left to end, that is what was wanted: it is not asked again.
+fn end_refused(state: &AppState, machine_id: Uuid, request: &CodexRequest, reason: Option<&str>) {
+    let person = match request.origin {
+        CodexRequestOrigin::Person(_) => return,
+        CodexRequestOrigin::AccessEnded { person, .. } => person,
+        CodexRequestOrigin::NotAsked => NOBODY,
+    };
+    let (instance_id, end, nothing_left) = match &request.action {
+        CodexInstanceAction::SignOut { instance_id } => {
+            (instance_id, CodexLoginEnd::SignOut, ALREADY_SIGNED_OUT)
+        }
+        CodexInstanceAction::CancelSignIn { instance_id } => {
+            (instance_id, CodexLoginEnd::CancelSignIn, NO_SIGN_IN)
+        }
+        _ => return,
+    };
+    if reason == Some(nothing_left) {
+        state
+            .sessions
+            .codex_login_ended(&machine_id, instance_id, person, end);
+    } else {
+        tracing::warn!(%machine_id, %instance_id, ?end, "a machine refused to end a Codex login or sign-in");
+    }
 }
 
 /// One audit row in the machine owner's cluster. The system administrator
@@ -917,9 +1006,13 @@ async fn audit(
 // When access ends (design Decision 10)
 // ---------------------------------------------------------------------------
 
-/// Whether `person` keeps a login they have on `machine_id`. Wider than
-/// [`codex_access`], so that no passing state signs anyone out: a project that
-/// is suspended or not listed on the machine now still counts.
+/// Whether `person` still has a way to `machine_id`, whose owner is `owner`:
+/// they own it, they are a member of its cluster who may use it, or they have
+/// a role in a project of its owner that it hosts. These are the ways that
+/// [`codex_access`] lets them in, except that the project does not have to be
+/// open in front of them, and that a project which is only stopped, or that
+/// the daemon left out of its list a moment ago, still counts. A suspended
+/// project lets nobody in, so it does not.
 async fn keeps_login(
     state: &AppState,
     person: Uuid,
@@ -938,20 +1031,56 @@ async fn keeps_login(
     if !active {
         return Ok(false);
     }
-    Ok(state
+    if state
         .db
         .cluster_member_can_use_machine(&owner, &person, &machine_id.to_string())
         .await?
-        || state
-            .db
-            .is_member_of_project_owned_by(&owner, &person)
-            .await?)
+    {
+        return Ok(true);
+    }
+    for project_id in state.db.active_projects_shared_by(&owner, &person).await? {
+        if hosts_project(state, machine_id, &project_id).await {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the project is on `machine_id`, running or not: its daemon lists
+/// it, or one of its tabs belongs there. A project whose tabs cannot be read
+/// may be.
+async fn hosts_project(state: &AppState, machine_id: Uuid, project_id: &str) -> bool {
+    if state
+        .sessions
+        .machine_hosts_project(&machine_id, project_id)
+    {
+        return true;
+    }
+    if let TabOwners::Known(owners) =
+        crate::open_state::project_tab_owners(state, project_id, None).await
+    {
+        if owners
+            .iter()
+            .any(|owner| owner.machine_id == Some(machine_id))
+        {
+            return true;
+        }
+    }
+    for session_id in state.sessions.project_session_ids(project_id) {
+        if state.storage.load_pane_roster(&session_id).await.is_err() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Ask `machine_id` to sign out each login, and cancel each sign-in, of a
-/// person who lost access to it: of anyone, or of one of `people`. While the
-/// machine is offline nothing can be asked; its first report after it
-/// registers comes here again. A database error changes nothing.
+/// person who lost access to it: of anyone, or of one of `people`. For anyone,
+/// a sign-in that this server passed on for nobody is cancelled too: nobody
+/// can be shown its code, and it keeps the person who may have started it
+/// before the server restarted from starting again. While the machine is
+/// offline nothing can be asked; its first report after it registers comes
+/// here again. A database error changes nothing.
 async fn end_lost_logins(state: &AppState, machine_id: Uuid, people: Option<&[Uuid]>) {
     let Some(machine) = state.sessions.codex_machine(&machine_id) else {
         return;
@@ -959,66 +1088,82 @@ async fn end_lost_logins(state: &AppState, machine_id: Uuid, people: Option<&[Uu
     let Some(report) = machine.report.filter(|_| machine.online) else {
         return;
     };
-    let mut lost: HashMap<Uuid, bool> = HashMap::new();
-    for instance in &report.instances {
-        let instance_id = &instance.instance_id;
-        let login = instance
-            .signed_in_by
-            .filter(|_| instance.state != CodexSignInState::SignedOut)
-            .map(|person| (person, CodexLoginEnd::SignOut));
-        let sign_in = instance
-            .pending
-            .as_ref()
-            .map(|pending| (pending.requested_by, CodexLoginEnd::CancelSignIn));
-        for (person, end) in login.into_iter().chain(sign_in) {
-            if people.is_some_and(|people| !people.contains(&person)) {
-                continue;
-            }
-            let has_lost = match lost.get(&person) {
-                Some(lost) => *lost,
-                None => {
-                    let has_lost = match keeps_login(state, person, machine_id, machine.owner).await
-                    {
-                        Ok(keeps) => !keeps,
-                        Err(error) => {
-                            tracing::warn!(%machine_id, user_id = %person, %error, "could not check the access behind a Codex login");
-                            false
-                        }
-                    };
-                    lost.insert(person, has_lost);
-                    has_lost
-                }
+    let logins = state
+        .sessions
+        .codex_logins(&machine_id)
+        .into_iter()
+        .map(|login| {
+            let origin = CodexRequestOrigin::AccessEnded {
+                person: login.person,
+                known: login.believed,
             };
-            if !has_lost
-                || !state
-                    .sessions
-                    .claim_codex_login_end(machine_id, instance_id, person, end)
-            {
-                continue;
+            (
+                login.instance_id,
+                login.person,
+                CodexLoginEnd::SignOut,
+                origin,
+            )
+        });
+    let sign_ins = report.instances.iter().filter_map(|instance| {
+        let person = instance.pending.as_ref()?.requested_by;
+        let origin = if person == NOBODY {
+            CodexRequestOrigin::NotAsked
+        } else {
+            CodexRequestOrigin::AccessEnded {
+                person,
+                known: true,
             }
-            let action = match end {
-                CodexLoginEnd::SignOut => CodexInstanceAction::SignOut {
-                    instance_id: instance_id.clone(),
-                },
-                CodexLoginEnd::CancelSignIn => CodexInstanceAction::CancelSignIn {
-                    instance_id: instance_id.clone(),
-                },
-            };
-            tracing::info!(%machine_id, %instance_id, user_id = %person, "ending the Codex login of a person who lost access");
-            if state
+        };
+        let end = CodexLoginEnd::CancelSignIn;
+        Some((instance.instance_id.clone(), person, end, origin))
+    });
+    let mut lost: HashMap<Uuid, bool> = HashMap::from([(NOBODY, true)]);
+    for (instance_id, person, end, origin) in logins.chain(sign_ins) {
+        if people.is_some_and(|people| !people.contains(&person)) {
+            continue;
+        }
+        let has_lost = match lost.get(&person) {
+            Some(lost) => *lost,
+            None => {
+                let has_lost = match keeps_login(state, person, machine_id, machine.owner).await {
+                    Ok(keeps) => !keeps,
+                    Err(error) => {
+                        tracing::warn!(%machine_id, user_id = %person, %error, "could not check the access behind a Codex login");
+                        false
+                    }
+                };
+                lost.insert(person, has_lost);
+                has_lost
+            }
+        };
+        if !has_lost
+            || !state
                 .sessions
-                .send_codex_command(
-                    machine_id,
-                    machine.owner,
-                    CodexRequestOrigin::AccessEnded { person },
-                    action,
-                )
-                .is_none()
-            {
-                state
-                    .sessions
-                    .release_codex_login_end(&machine_id, instance_id, person, end);
-            }
+                .claim_codex_login_end(machine_id, &instance_id, person, end)
+        {
+            continue;
+        }
+        let action = match end {
+            CodexLoginEnd::SignOut => CodexInstanceAction::SignOut {
+                instance_id: instance_id.clone(),
+            },
+            CodexLoginEnd::CancelSignIn => CodexInstanceAction::CancelSignIn {
+                instance_id: instance_id.clone(),
+            },
+        };
+        if person == NOBODY {
+            tracing::info!(%machine_id, %instance_id, "cancelling a Codex sign-in that was not asked for here");
+        } else {
+            tracing::info!(%machine_id, %instance_id, user_id = %person, "ending the Codex login of a person who lost access");
+        }
+        if state
+            .sessions
+            .send_codex_command(machine_id, machine.owner, origin, action)
+            .is_none()
+        {
+            state
+                .sessions
+                .release_codex_login_end(&machine_id, &instance_id, person, end);
         }
     }
 }

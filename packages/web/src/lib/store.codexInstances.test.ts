@@ -382,7 +382,7 @@ describe("a tab on a named instance", () => {
     expect(sentFrames(ws, "add_pane")).toEqual([]);
   });
 
-  it("keeps its id in the roster, and lends it to the session list, which lacks it", async () => {
+  it("keeps its id in the roster, and its id and its own limit as the session list sends them", async () => {
     const ws = await openSocket();
     authenticate(ws);
     useStore.setState({ sessionId: SID, isAttached: true });
@@ -390,15 +390,21 @@ describe("a tab on a named instance", () => {
     deliver(ws, { type: "pane_list", session_id: SID, panes: [pane, { ...pane, pane_id: 5, codex_instance: undefined }] });
     expect(useStore.getState().paneConfigs?.map((entry: PaneConfig) => entry.codex_instance)).toEqual([TEAM, undefined]);
 
-    const summary = { label: "Codex", kind: "terminal", provider: "codex", machine_id: MACHINE, is_working: false };
+    // As in the protocol's server-sessions-codex-instance.json. Pane 5 is on
+    // the instance here, and pane 4 is not: the list is newer than the roster.
+    const summary = { kind: "terminal", provider: "codex", is_working: false, awaiting_answer: false, machine_id: MACHINE, hostname: "zoo-005" };
+    const limit = { window: "weekly", resets_at: "2027-01-03T09:00:00Z" };
     deliver(ws, {
       type: "sessions",
-      sessions: [
-        { id: SID, project_name: "p", status: "active", panes: [{ ...summary, pane_id: 4 }, { ...summary, pane_id: 5 }] },
-        { id: "20000000-0000-4000-8000-000000000009", project_name: "q", status: "active", panes: [{ ...summary, pane_id: 4 }] },
-      ],
+      sessions: [{
+        id: SID, working_dir: "/workspace/project", hostname: "zoo-005", status: "active", is_active: true,
+        panes: [{ ...summary, pane_id: 4 }, { ...summary, pane_id: 5, usage_limited: limit, codex_instance: TEAM }],
+      }],
     });
-    const listed = useStore.getState().sessions.map((session) => session.panes?.map((entry) => entry.codex_instance));
-    expect(listed).toEqual([[TEAM, undefined], [undefined]]);
+    const [listed] = useStore.getState().sessions;
+    expect(listed.panes?.map((entry) => [entry.pane_id, entry.codex_instance, entry.usage_limited])).toEqual([
+      [4, undefined, undefined],
+      [5, TEAM, limit],
+    ]);
   });
 });

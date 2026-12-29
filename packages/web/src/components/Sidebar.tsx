@@ -119,7 +119,7 @@ interface ShareListState {
 }
 
 export function Sidebar({ onClose, onCollapse, width }: SidebarProps) {
-  const { cliClients, sessions, machines, usageLimits, attachSession, openSessionPane, forgetProject, refreshCliClients, listSessions, sessionId, connected, token } = useStore();
+  const { cliClients, sessions, machines, usageLimits, codexInstances, attachSession, openSessionPane, forgetProject, refreshCliClients, listSessions, sessionId, connected, token } = useStore();
   // Which list the sidebar is showing. Projects answer "where do I want to go";
   // idle agents answer "who is waiting for me", which the project view cannot
   // express — a project with one busy pane reads as working, hiding the rest.
@@ -190,11 +190,11 @@ export function Sidebar({ onClose, onCollapse, width }: SidebarProps) {
             session,
             pane,
             awaitingAnswer: pane.awaiting_answer === true,
-            usageLimit: paneUsageLimit(session, pane, usageLimits, availabilityNow),
+            usageLimit: paneUsageLimit(session, pane, usageLimits, availabilityNow, codexInstances),
             autopilot: autopilotListStatus(pane.autopilot),
           })),
       ),
-    [availabilityNow, machines, sessions, usageLimits],
+    [availabilityNow, codexInstances, machines, sessions, usageLimits],
   );
   const pendingAgents = useMemo(
     () => waitingAgents.filter((agent) => agent.awaitingAnswer),

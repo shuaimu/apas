@@ -9,7 +9,7 @@ Read `design.md` first. Decision numbers below refer to it. Texts in quotes ther
 | 3 CLI: instances | `crates/client-cli/src/codex_instances/**`, `usage.rs`, `host_storage.rs`, `app_host.rs`, `mode/daemon.rs`, `main.rs` | 1 |
 | 4 CLI: tabs | `crates/client-cli/src/mode/dual_pane.rs`, `mode/dual_pane/**`, `terminal_pane.rs`, `pane_host.rs`, `transcript.rs`, `transcript/**`, `tui/app.rs` (one field of `AddTabWithConfig`) | 1 (uses the skeleton until 3 lands) |
 | 5 Web: data and components | `packages/web/src/lib/store.ts`, `lib/codexInstances.ts`, `lib/usageLimitStatus.ts`, `components/codex/**` | 1 |
-| 6 Web: placement | `components/tabs/TabBar.tsx`, `components/tabs/TabbedView.tsx`, `components/mobile/MobileSessionActivity.tsx`, `components/cluster/MachinesView.tsx`, their tests | 5 |
+| 6 Web: placement | `components/tabs/TabBar.tsx`, `components/tabs/TabbedView.tsx`, `components/tabs/CodexTabLogin.tsx`, `components/mobile/MobileSessionActivity.tsx`, `components/mobile/MobileCodeHome.tsx`, `components/cluster/MachinesView.tsx`, `components/Sidebar.tsx`, `components/overview/ResourceUseRollup.tsx`, their tests. After part 5: the pane summaries in `lib/store.ts` and `lib/usageLimitStatus.ts` | 5 |
 | 7 Smoke | a new `scripts/test_codex_instances.py` and its stand-in `codex` | 2, 3, 4, 6 |
 | 8 Runbook and rollout | `AGENTS.md`, `README.md` | 7 |
 
@@ -77,16 +77,16 @@ If a part needs a change in another part's file, ask that part's agent for it.
 
 ## 6. Web: placement
 
-- [ ] 6.1 `TabBar.tsx`: the login step after Codex, and **Add a login** when there is none yet and `can_add`. Without named instances one click still creates the tab
-- [ ] 6.2 `MobileSessionActivity.tsx`: the same in the Add agent sheet
-- [ ] 6.3 `MachinesView.tsx`: the **Codex logins** section, for the owner and in a shared cluster's view
-- [ ] 6.4 `TabbedView.tsx` and `MobileSessionActivity.tsx`: the instance's name in the toolbar, and **Sign in** on a tab stopped for a sign-out
-- [ ] 6.5 Tests for each. Look at every state at 1440, 768, 390 and 360 px, light and dark, against a stand-in server
+- [x] 6.1 `TabBar.tsx`: the login step after Codex, and **Add a login** when there is none yet and `can_add`. Without named instances one click still creates the tab
+- [x] 6.2 `MobileSessionActivity.tsx`: the same in the Add agent sheet
+- [x] 6.3 `MachinesView.tsx`: the **Codex logins** section, for the owner and in a shared cluster's view
+- [x] 6.4 `TabbedView.tsx` and `MobileSessionActivity.tsx`: the instance's name in the toolbar, and **Sign in** on a tab stopped for a sign-out
+- [x] 6.5 Tests for each. Look at every state at 1440, 768, 390 and 360 px, light and dark, against a stand-in server
 
 ## 7. Verification
 
 - [ ] 7.1 The complete gates: Rust workspace, static musl CLI build, protocol, web tests, lint, typecheck and build, native tests unchanged, `openspec validate add-named-codex-instances --strict`
-- [ ] 7.2 `scripts/test_codex_instances.py`: a real server and daemon on loopback, temporary accounts and a stand-in `codex`. Three people: the owner, a member, a project member. Add, sign in, use, sign out, revoke, delete, restart the server and the daemon. Afterwards search the server's data and both logs for the stand-in's code, token, names and emails
+- [x] 7.2 `scripts/test_codex_instances.py`: a real server and daemon on loopback, temporary accounts and a stand-in `codex`. Three people: the owner, a member, a project member. Add, sign in, use, sign out, revoke, delete, restart the server and the daemon. Afterwards search the server's data and both logs for the stand-in's code, token, names and emails
 - [ ] 7.3 With the owner's agreement and one account of their own, on one machine: a real sign-in finished on a phone; a tab that answers; its conversation and limits in APAS while a Default tab works in the same directory; a daemon reboot that keeps the tab; a sign-out that stops it. This checks the assumptions listed in `design.md`. Correct the design where it is wrong
 - [ ] 7.4 On two machines that share a home: an instance on each, one project on both, a tab on each
 
