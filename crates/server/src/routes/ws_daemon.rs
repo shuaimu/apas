@@ -125,7 +125,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         tracing::warn!("Daemon sent a Codex instance message before register");
                     }
                     Err(err) => {
-                        tracing::warn!("Failed to parse daemon registration message: {}", err);
+                        tracing::warn!(
+                            "Failed to parse daemon registration message: {}",
+                            super::parse_error_position(&err)
+                        );
                     }
                 }
             }
@@ -257,7 +260,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 }
                             }
                             Err(err) => {
-                                tracing::warn!("Failed to parse daemon message: {}", err);
+                                tracing::warn!(
+                                    "Failed to parse daemon message: {}",
+                                    super::parse_error_position(&err)
+                                );
                             }
                         }
                     }

@@ -10409,7 +10409,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to parse message: {}", e);
+                    tracing::warn!(
+                        "Failed to parse message: {}",
+                        super::parse_error_position(&e)
+                    );
                 }
             }
         }
