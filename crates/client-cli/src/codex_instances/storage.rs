@@ -16,8 +16,11 @@
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use shared::{
@@ -31,6 +34,8 @@ use super::CodexInstancePaths;
 pub(super) const ROOT: &str = "codex";
 const LIST: &str = "instances.json";
 const LOCK: &str = "instances.lock";
+/// How long a change waits for the lock.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// A directory still being filled, and one being removed. Only a daemon that
 /// ended half-way leaves one, and the next one removes it.
 const ADDING: &str = ".adding-";
@@ -46,6 +51,38 @@ const CONFIG: &str = r#"cli_auth_credentials_store = "file"
 [features]
 daemon_auto_start = false
 "#;
+
+/// What takes an instance's login away.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Closing {
+    SignOut,
+    Delete,
+}
+
+/// A sign-out or a deletion that was accepted and is not finished. It is in
+/// the list so that the next daemon finishes what this one does not.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Accepted {
+    pub what: Closing,
+    /// Who hears of it when it fails. The server asks for some by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<Uuid>,
+}
+
+/// Which file the login is in, to notice when it is another one. It is known
+/// without a look inside, and says nothing about the login.
+///
+/// The device is left out: its number can change when the machine restarts.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LoginFile {
+    inode: u64,
+    size: u64,
+    /// Seconds and nanoseconds. A program can set the first of the two times
+    /// back, but not the second.
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
 
 /// One instance in the list. It has no `Debug`, because it holds a name and an
 /// email, which no log line may contain.
@@ -65,6 +102,12 @@ pub(super) struct Record {
     /// What [`super::TabLease::sign_in`] says of this login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
+    /// The file that all of this was found out for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_file: Option<LoginFile>,
+    /// While this is here no tab starts on the instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<Accepted>,
 }
 
 impl Record {
@@ -78,6 +121,8 @@ impl Record {
             signed_in_at: None,
             account: None,
             sign_in: None,
+            login_file: None,
+            closing: None,
         }
     }
 
@@ -87,6 +132,15 @@ impl Record {
         self.signed_in_at = None;
         self.account = None;
         self.sign_in = None;
+        self.login_file = None;
+    }
+
+    /// Whether anything is known about a login.
+    pub fn knows_login(&self) -> bool {
+        self.signed_in_by.is_some()
+            || self.signed_in_at.is_some()
+            || self.account.is_some()
+            || self.login_file.is_some()
     }
 }
 
@@ -125,10 +179,23 @@ impl From<io::Error> for ChangeError {
     }
 }
 
+/// The directory for this user that an administrator prepares.
+pub(super) enum Durable {
+    InOrder(PathBuf),
+    /// Not there, or not private any more.
+    NotInOrder(PathBuf),
+    /// Not for this process.
+    #[cfg_attr(test, allow(dead_code))]
+    NotUsed,
+}
+
 /// The root directory, canonical. It is created with the first instance.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Storage {
     root: PathBuf,
+    /// Another root of this machine that also has instances. They are not
+    /// used, and somebody has to look at them.
+    pub left_out: Option<PathBuf>,
 }
 
 impl Storage {
@@ -138,10 +205,14 @@ impl Storage {
         // A run with a configuration directory of its own must not touch this
         // user's real state, and least of all sign its logins out because
         // another server does not know the people who signed in.
-        let durable = std::env::var_os("APAS_CONFIG_DIR")
-            .is_none()
-            .then(crate::host_storage::durable_user_root)
-            .flatten();
+        let durable = if std::env::var_os("APAS_CONFIG_DIR").is_some() {
+            Durable::NotUsed
+        } else {
+            match crate::host_storage::durable_user_root() {
+                Some(dir) => Durable::InOrder(dir),
+                None => Durable::NotInOrder(crate::host_storage::durable_user_path()),
+            }
+        };
         Self::select(
             durable,
             crate::config::Config::config_dir().ok(),
@@ -152,25 +223,66 @@ impl Storage {
     /// `durable` when the machine is provisioned, otherwise `config_dir` when
     /// it is on a local disk. Never a shared home: two machines would refresh
     /// one login's tokens. Never `/var/tmp`, which the system cleans.
+    ///
+    /// A root that has a list stays the machine's root. Otherwise a machine
+    /// that is provisioned later, or whose directory is not in order for a
+    /// while, would start an empty list elsewhere, and the logins in the first
+    /// one would be out of everybody's sight and beyond a sign-out.
     pub fn select(
-        durable: Option<PathBuf>,
+        durable: Durable,
         config_dir: Option<PathBuf>,
         on_local_disk: impl Fn(&Path) -> io::Result<bool>,
     ) -> Result<Self, Unavailable> {
-        let parent = durable
-            .or_else(|| config_dir.filter(|dir| on_local_disk(dir).unwrap_or(false)))
-            .and_then(|dir| dir.canonicalize().ok())
-            .ok_or(Unavailable::NoPrivateStorage)?;
         // Canonical, because Codex reports canonical paths and the
         // conversation lookup compares them.
+        let root = |dir: PathBuf| Some(dir.canonicalize().ok()?.join(ROOT));
+        let mut not_in_order = None;
+        let durable = match durable {
+            Durable::InOrder(dir) => root(dir),
+            Durable::NotInOrder(dir) => {
+                not_in_order =
+                    root(dir).filter(|root| fs::symlink_metadata(root.join(LIST)).is_ok());
+                not_in_order.clone()
+            }
+            Durable::NotUsed => None,
+        };
+        let config_dir = config_dir
+            .filter(|dir| on_local_disk(dir).unwrap_or(false))
+            .and_then(root);
+        let roots: Vec<PathBuf> = [durable, config_dir].into_iter().flatten().collect();
+        let mut listed: Vec<&PathBuf> = roots.iter().filter(|root| has_list(root)).collect();
+        if listed.iter().any(|root| has_instances(root)) {
+            listed.retain(|root| has_instances(root));
+        }
+        let mut choice = listed.into_iter();
+        let chosen = choice
+            .next()
+            .or(roots.first())
+            .ok_or(Unavailable::NoPrivateStorage)?;
+        if not_in_order.as_ref() == Some(chosen) {
+            return Err(Unavailable::NotPrivate);
+        }
         let storage = Self {
-            root: parent.join(ROOT),
+            root: chosen.clone(),
+            left_out: choice.next().filter(|root| has_instances(root)).cloned(),
         };
         match check_private(&storage.root) {
             Ok(()) => Ok(storage),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(storage),
             Err(_) => Err(Unavailable::NotPrivate),
         }
+    }
+
+    #[cfg(test)]
+    pub fn at(root: PathBuf) -> Self {
+        Self {
+            root,
+            left_out: None,
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn dir(&self, id: &str) -> InstanceDir {
@@ -185,29 +297,7 @@ impl Storage {
     }
 
     fn read_list(&self) -> io::Result<Vec<Record>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(self.root.join(LIST));
-        let mut file = match file {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
-        // Not the parser's own error, which can quote a name.
-        let invalid = || io::Error::from(ErrorKind::InvalidData);
-        let list: List = serde_json::from_str(&raw).map_err(|_| invalid())?;
-        let mut seen = HashSet::new();
-        let valid = list
-            .instances
-            .iter()
-            .all(|record| is_codex_instance_id(&record.id) && seen.insert(record.id.as_str()));
-        if !valid {
-            return Err(invalid());
-        }
-        Ok(list.instances)
+        read_list(&self.root)
     }
 
     fn write_list(&self, instances: Vec<Record>) -> io::Result<()> {
@@ -273,26 +363,35 @@ impl Storage {
         })
     }
 
-    pub fn change_record(
-        &self,
-        id: &str,
-        change: impl FnOnce(&mut Record),
-    ) -> Result<(), ChangeError> {
+    /// Bring an instance's entry in line with `record`.
+    pub fn save(&self, record: Record) -> Result<(), ChangeError> {
         self.change(|list| {
-            change(find(list, id)?);
+            let entry = find(list, &record.id)?;
+            *entry = record;
             Ok(())
         })
     }
 
-    /// Remove an instance's directory and take it off the list. The login must
-    /// be gone already.
-    pub fn delete(&self, id: &str) -> Result<(), ChangeError> {
+    /// Remove an instance's directory. Its entry stays until
+    /// [`Storage::take_off`]. The login must be gone already, except from a
+    /// directory that leads elsewhere.
+    pub fn remove(&self, id: &str) -> io::Result<()> {
         let leaving = self.root.join(format!("{DELETING}{id}"));
+        // From an attempt that failed.
+        remove_whatever(&leaving);
         match fs::rename(self.dir(id).0, &leaving) {
-            Ok(()) => remove_whatever(&leaving),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
+        remove_whatever(&leaving);
+        // Anything else that remains is removed at the next daemon start.
+        if InstanceDir(leaving).login_stored() {
+            return Err(ErrorKind::Other.into());
+        }
+        Ok(())
+    }
+
+    pub fn take_off(&self, id: &str) -> Result<(), ChangeError> {
         self.change(|list| {
             list.retain(|record| record.id != id);
             Ok(())
@@ -300,7 +399,8 @@ impl Storage {
     }
 
     /// Finish what an earlier daemon left half-done: unfinished directories go,
-    /// and so does an entry whose directory is already gone.
+    /// and so does an entry whose directory is already gone. One that is still
+    /// being deleted stays, because something can still run on it.
     pub fn clean_up(&self) {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
@@ -318,6 +418,7 @@ impl Storage {
         let Ok(list) = self.read_list() else { return };
         let gone: Vec<String> = list
             .into_iter()
+            .filter(|record| record.closing.is_none())
             .map(|record| record.id)
             .filter(|id| {
                 fs::symlink_metadata(self.dir(id).0)
@@ -333,6 +434,45 @@ impl Storage {
             Ok(())
         });
     }
+}
+
+/// An error reading it counts as a list that is there.
+fn has_list(root: &Path) -> bool {
+    match fs::symlink_metadata(root.join(LIST)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
+/// So does one that cannot be read as a list with instances.
+fn has_instances(root: &Path) -> bool {
+    read_list(root).map_or(true, |list| !list.is_empty())
+}
+
+fn read_list(root: &Path) -> io::Result<Vec<Record>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join(LIST));
+    let mut file = match file {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    // Not the parser's own error, which can quote a name.
+    let invalid = || io::Error::from(ErrorKind::InvalidData);
+    let list: List = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let mut seen = HashSet::new();
+    let valid = list
+        .instances
+        .iter()
+        .all(|record| is_codex_instance_id(&record.id) && seen.insert(record.id.as_str()));
+    if !valid {
+        return Err(invalid());
+    }
+    Ok(list.instances)
 }
 
 fn find<'a>(list: &'a mut [Record], id: &str) -> Result<&'a mut Record, ChangeError> {
@@ -358,6 +498,20 @@ fn check_free(
         )));
     }
     Ok(())
+}
+
+/// How an instance's directories are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    /// As APAS made them.
+    Private,
+    /// This user's own, and open to others.
+    Open,
+    /// One is a link, or somebody else's. Behind it can be the owner's
+    /// `~/.codex`, so that to use it would spend the Default login, and to
+    /// sign it out would end that.
+    Elsewhere,
+    Missing,
 }
 
 /// One instance's directory.
@@ -399,15 +553,36 @@ impl InstanceDir {
         config.write_all(CONFIG.as_bytes())
     }
 
-    /// Whether every directory is this user's own, private and no link, and the
-    /// login is no link either. A link could lead into the owner's `~/.codex`,
-    /// and so spend, or on a sign-out end, the Default login.
-    pub fn is_private(&self) -> bool {
+    pub fn access(&self) -> Access {
         let paths = self.paths();
-        check_private(&self.0).is_ok()
-            && check_private(&paths.home).is_ok()
-            && check_private(&paths.sqlite).is_ok()
-            && !fs::symlink_metadata(self.auth_file()).is_ok_and(|meta| meta.is_symlink())
+        let each = [&self.0, &paths.home, &paths.sqlite].map(|dir| access(dir));
+        // The worst of them.
+        [Access::Elsewhere, Access::Missing, Access::Open]
+            .into_iter()
+            .find(|access| each.contains(access))
+            .unwrap_or(Access::Private)
+    }
+
+    /// Whether the login is a link, which can lead to the Default login.
+    pub fn login_is_a_link(&self) -> bool {
+        fs::symlink_metadata(self.auth_file()).is_ok_and(|meta| meta.is_symlink())
+    }
+
+    /// Make the directories private again. Whether others could write there:
+    /// what is in them then need not be what this user's Codex left.
+    pub fn close_to_others(&self) -> io::Result<bool> {
+        let paths = self.paths();
+        let mut others_could_write = false;
+        // From the outside in, so that nobody else swaps one meanwhile.
+        for dir in [&self.0, &paths.home, &paths.sqlite] {
+            let meta = fs::symlink_metadata(dir)?;
+            if !is_own_directory(&meta) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            others_could_write |= meta.mode() & 0o022 != 0;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(others_could_write)
     }
 
     /// Whether a login is stored, by the file's existence only. An error other
@@ -420,8 +595,23 @@ impl InstanceDir {
         }
     }
 
-    /// Remove the stored login without reading it.
+    /// `None` when there is none, or nothing can be said.
+    pub fn login_file(&self) -> Option<LoginFile> {
+        let meta = fs::symlink_metadata(self.auth_file()).ok()?;
+        Some(LoginFile {
+            inode: meta.ino(),
+            size: meta.size(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// Remove the stored login without reading it. If it is a link, only the
+    /// link goes.
     pub fn remove_login(&self) -> io::Result<()> {
+        if self.access() == Access::Elsewhere {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         match fs::remove_file(self.auth_file()) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
             _ => Ok(()),
@@ -446,15 +636,31 @@ impl InstanceDir {
     }
 }
 
-/// `path` is a directory of this user, not a link, with mode 0700. One that is
-/// more open is refused rather than repaired: whoever opened it may have read
-/// or replaced what is inside.
-fn check_private(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o777 != 0o700 {
-        return Err(ErrorKind::PermissionDenied.into());
+fn is_own_directory(meta: &fs::Metadata) -> bool {
+    meta.is_dir() && meta.uid() == unsafe { libc::getuid() }
+}
+
+fn access(dir: &Path) -> Access {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !is_own_directory(&meta) => Access::Elsewhere,
+        Ok(meta) if meta.mode() & 0o777 != 0o700 => Access::Open,
+        Ok(_) => Access::Private,
+        Err(error) if error.kind() == ErrorKind::NotFound => Access::Missing,
+        // It is inside one that lets not even this user in.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Access::Open,
+        Err(_) => Access::Elsewhere,
     }
-    Ok(())
+}
+
+/// `path` is a directory of this user, not a link, with mode 0700. One that is
+/// more open is not used: whoever opened it may have read or replaced what is
+/// inside.
+fn check_private(path: &Path) -> io::Result<()> {
+    match access(path) {
+        Access::Private => Ok(()),
+        Access::Missing => Err(ErrorKind::NotFound.into()),
+        Access::Open | Access::Elsewhere => Err(ErrorKind::PermissionDenied.into()),
+    }
 }
 
 fn ensure_private(path: &Path) -> io::Result<()> {
@@ -496,7 +702,18 @@ impl ListLock {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        fs2::FileExt::lock_exclusive(&file)?;
+        // Only the daemon takes it, for a moment. A sign-out must not wait for
+        // ever for something that holds it and hangs.
+        let deadline = Instant::now() + LOCK_WAIT;
+        while let Err(error) = fs2::FileExt::try_lock_exclusive(&file) {
+            if error.kind() != fs2::lock_contended_error().kind() {
+                return Err(error);
+            }
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(Self(file))
     }
 }

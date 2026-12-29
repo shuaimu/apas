@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt as _};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use super::service::Timings;
-use super::storage::{Storage, Unavailable};
+use super::storage::{Durable, Storage, Unavailable};
 use super::testing::{timings, CapturedLog, StandIn, TestInstance, ACCESS_TOKEN, EMAIL, USER_CODE};
 use super::*;
 
@@ -435,11 +436,8 @@ fn a_network_home_cannot_keep_instances() {
     fs::create_dir(&durable).unwrap();
     fs::create_dir(&config).unwrap();
     let select = |durable: Option<&Path>, local: bool| {
-        Storage::select(
-            durable.map(Path::to_path_buf),
-            Some(config.clone()),
-            move |_| Ok(local),
-        )
+        let durable = durable.map_or(Durable::NotUsed, |dir| Durable::InOrder(dir.into()));
+        Storage::select(durable, Some(config.clone()), move |_| Ok(local))
     };
     let unavailable = Err(Unavailable::NoPrivateStorage);
     assert!(select(None, true).is_ok());
@@ -449,18 +447,79 @@ fn a_network_home_cannot_keep_instances() {
     assert_eq!(select(Some(&durable), false), select(Some(&durable), true));
     assert_ne!(select(Some(&durable), true), select(None, true));
     // A disk that cannot be asked is not taken for a local one.
-    let unknown = Storage::select(None, Some(config.clone()), |_| {
+    let unknown = Storage::select(Durable::NotUsed, Some(config.clone()), |_| {
         Err(std::io::Error::other("no answer"))
     });
     assert_eq!(unknown, unavailable);
-    assert_eq!(Storage::select(None, None, |_| Ok(true)), unavailable);
+    let nowhere = Storage::select(Durable::NotUsed, None, |_| Ok(true));
+    assert_eq!(nowhere, unavailable);
     // Looking creates nothing.
     assert!(fs::read_dir(&config).unwrap().next().is_none());
 }
 
+/// Otherwise a login could leave everybody's sight and stay on the disk.
+#[test]
+fn a_machine_keeps_the_directory_that_has_its_list() {
+    let dirs = tempfile::tempdir().unwrap();
+    let made = |name: &str| {
+        let dir = dirs.path().canonicalize().unwrap().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let (durable, config) = (made("durable"), made("config"));
+    let select = |durable: Durable| Storage::select(durable, Some(config.clone()), |_| Ok(true));
+    let in_order = || Durable::InOrder(durable.clone());
+    let not_in_order = || Durable::NotInOrder(durable.clone());
+
+    let first = select(not_in_order()).unwrap();
+    assert_eq!(first.root(), config.join("codex"));
+    let id = first.add(NAME, "here").ok().unwrap().id;
+    // The machine is provisioned now. An empty list there changes nothing.
+    assert_eq!(select(in_order()), Ok(first.clone()));
+    let second = Storage::at(durable.join("codex"));
+    let other = second.add(NAME, "here").ok().unwrap().id;
+    second.take_off(&other).ok().unwrap();
+    assert!(durable.join("codex/instances.json").exists());
+    assert_eq!(select(in_order()), Ok(first.clone()));
+
+    // Both have some, however that came about. That is said, and nothing is
+    // taken from one to the other.
+    second.add(NAME, "here").ok().unwrap();
+    let chosen = select(in_order()).unwrap();
+    assert_eq!(chosen.root(), second.root());
+    assert_eq!(chosen.left_out.as_deref(), Some(first.root()));
+    assert_eq!(chosen.list().ok().unwrap().len(), 1);
+
+    // The other way round: a directory that is not in order for a while is
+    // not replaced by an empty one, or by an older one.
+    assert_eq!(select(not_in_order()), Err(Unavailable::NotPrivate));
+    first.take_off(&id).ok().unwrap();
+    assert_eq!(select(not_in_order()), Err(Unavailable::NotPrivate));
+
+    // Nobody can say that a list has no instances when it cannot be read.
+    fs::write(durable.join("codex/instances.json"), "no list").unwrap();
+    let chosen = select(in_order()).unwrap();
+    assert_eq!(chosen.root(), second.root());
+    assert!(chosen.list().is_err());
+}
+
+#[tokio::test]
+async fn a_machine_with_instances_in_two_places_says_so_in_its_log() {
+    let log = CapturedLog::start();
+    let dirs = tempfile::tempdir().unwrap();
+    let mut storage = Storage::at(dirs.path().join("used"));
+    storage.left_out = Some(dirs.path().join("left-out"));
+    testing::service_on(Ok(storage)).take_charge();
+    let log = log.text();
+    assert!(
+        log.contains("in two places") && log.contains("left-out"),
+        "{log}"
+    );
+}
+
 #[tokio::test]
 async fn a_machine_without_private_storage_says_what_to_do() {
-    let service = testing::empty_service();
+    let service = testing::service_on(Err(Unavailable::NoPrivateStorage));
     service.take_charge();
     let reason = format!(
         "test-host has no private local storage for Codex instances. Create /var/lib/apas/users/{} on it as the APAS runbook describes.",
@@ -538,8 +597,42 @@ async fn a_list_that_cannot_be_read_is_left_as_it_is() {
         );
         assert!(ask(&next, "1", None, delete(&id)).await.is_err());
         assert_eq!(fs::read_to_string(&list).unwrap(), bad);
+        // Its tabs do not say that it is gone, because it is not.
+        for service in [&next, &lab.codex.bystander()] {
+            let refused = service.begin_launch(&id, Uuid::new_v4(), 1).unwrap_err();
+            assert_eq!(refused, UNAVAILABLE_STATUS);
+        }
+        next.stop().await;
     }
     fs::write(&list, good).unwrap();
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_for_a_while_loses_no_tab() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.service.stop().await;
+    let list = lab.codex.root().join("instances.json");
+    let good = fs::read_to_string(&list).unwrap();
+    let service = lab.codex.bystander();
+    let (_, lease) = service.begin_launch(&id, Uuid::new_v4(), 1).unwrap();
+    let (_, ends_meanwhile) = service.begin_launch(&id, Uuid::new_v4(), 2).unwrap();
+    for _ in 0..2 {
+        fs::write(&list, "no list").unwrap();
+        assert!(!service.is_usable(&id));
+        fs::write(&list, &good).unwrap();
+        assert!(service.is_usable(&id));
+        assert_eq!(service.running_tabs(&id), 2);
+    }
+    fs::write(&list, "no list").unwrap();
+    assert!(!service.is_usable(&id));
+    drop(ends_meanwhile);
+    fs::write(&list, &good).unwrap();
+    assert!(service.is_usable(&id));
+    assert_eq!(service.running_tabs(&id), 1);
+    drop(lease);
+    assert_eq!(service.running_tabs(&id), 0);
     lab.finish().await;
 }
 
@@ -750,6 +843,48 @@ async fn a_code_that_nobody_uses_expires() {
     // OpenAI is told not to take it any more.
     assert_eq!(lab.codex.calls().last().unwrap(), "account/login/cancel");
     lab.finish().await;
+}
+
+/// The server cancels a sign-in from before its restart whenever it hears of
+/// one, which can be before Codex has given a code.
+#[tokio::test]
+async fn a_sign_in_can_be_cancelled_before_it_has_a_code() {
+    for codex_was_asked in [false, true] {
+        let lab = Lab::new("silent");
+        let id = lab.add().await;
+        lab.start_sign_in(&id).await;
+        if codex_was_asked {
+            eventually("Codex to be asked", || {
+                (!lab.codex.calls().is_empty()).then_some(())
+            })
+            .await;
+        }
+        assert_eq!(lab.report(&id).pending.unwrap().code, None);
+        let cancel = Action::CancelSignIn {
+            instance_id: id.clone(),
+        };
+        lab.ask_as(None, cancel).await.unwrap();
+        assert_eq!(lab.report(&id).pending, None);
+        lab.until_sign_in_ended(&id).await;
+        some_checks().await;
+        let report = lab.report(&id);
+        assert_eq!(
+            (report.state, report.failure),
+            (SignInState::SignedOut, None)
+        );
+        lab.codex.assert_nothing_runs().await;
+
+        // The person starts again.
+        lab.codex.set_mode("ok");
+        eventually("the instance to be free", || {
+            lab.service.is_quiet_for_test(&id).then_some(())
+        })
+        .await;
+        lab.start_sign_in(&id).await;
+        lab.codex.approve();
+        lab.until(&id, |report| report.account.is_some()).await;
+        lab.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -1108,6 +1243,294 @@ async fn a_deletion_ends_a_sign_in_and_outlasts_a_late_tab() {
     lab.finish().await;
 }
 
+// ---- A daemon that ends on the way --------------------------------------------
+
+fn a_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Sign in, ask for `closing`, let `until` pass, and end the daemon there. No
+/// part of it gets to finish. The instance and the person who asked.
+fn a_daemon_dies(
+    codex: &StandIn,
+    timings: Timings,
+    closing: impl Fn(&str) -> Action,
+    keep_a_tab: bool,
+    until: impl Fn(&Service, &str) -> bool,
+) -> (String, Uuid) {
+    let person = Uuid::new_v4();
+    let daemon = a_runtime();
+    let id = daemon.block_on(async {
+        let service = codex.service_with(timings, "http://127.0.0.1:9/");
+        let add = Action::Add { name: NAME.into() };
+        let id = ask(&service, "1", Some(person), add).await.unwrap();
+        codex.approve();
+        let sign_in = Action::SignIn {
+            instance_id: id.clone(),
+            notice: 1,
+        };
+        ask(&service, "2", Some(person), sign_in).await.unwrap();
+        eventually("the login", || {
+            let report = service.report().instances.remove(0);
+            (report.account.is_some() && !service.has_processes()).then_some(())
+        })
+        .await;
+        if keep_a_tab {
+            let (_, lease) = service.begin_launch(&id, Uuid::new_v4(), 1).unwrap();
+            std::mem::forget(lease);
+        }
+        ask(&service, "3", Some(person), closing(&id))
+            .await
+            .unwrap();
+        eventually("the moment", || until(&service, &id).then_some(())).await;
+        id
+    });
+    drop(daemon);
+    (id, person)
+}
+
+/// The list as it is on the disk.
+fn list_of(codex: &StandIn) -> String {
+    fs::read_to_string(codex.root().join("instances.json")).unwrap()
+}
+
+/// From the acceptance on, no process starts a tab on `id`, and the next
+/// daemon does what the last one did not.
+fn the_next_daemon_finishes(codex: &StandIn, id: &str, status: &str) {
+    codex.set_mode("ok");
+    a_runtime().block_on(async {
+        codex.assert_nothing_runs().await;
+        let refused = |service: &Service| {
+            let refused = service.begin_launch(id, Uuid::new_v4(), 1).unwrap_err();
+            assert_eq!(refused, status);
+            assert!(!service.is_usable(id));
+        };
+        // A project that runs without a daemon.
+        refused(&codex.bystander());
+        let service = codex.service();
+        refused(&service);
+        eventually("the rest", || {
+            let list = list_of(codex);
+            let login = codex.root().join(id).join("home/auth.json").exists();
+            (!login && !list.contains("closing") && !list.contains("signed_in")).then_some(())
+        })
+        .await;
+        let report = service.report().instances;
+        if status == MISSING_STATUS {
+            assert!(report.is_empty());
+            assert!(!codex.root().join(id).exists());
+            assert!(!list_of(codex).contains(id));
+        } else {
+            assert_eq!(report[0].state, SignInState::SignedOut);
+            assert_eq!((report[0].signed_in_by, &report[0].failure), (None, &None));
+        }
+        refused(&service);
+        service.stop().await;
+        codex.assert_nothing_runs().await;
+    });
+}
+
+#[test]
+fn an_accepted_sign_out_or_deletion_survives_the_daemon() {
+    type Asked = fn(&str) -> Action;
+    let both: [(Asked, &str); 2] = [(sign_out, SIGNED_OUT_STATUS), (delete, MISSING_STATUS)];
+    for (closing, status) in both {
+        // It has only just been accepted, and waits for a tab.
+        let codex = StandIn::new("ok");
+        let (id, _) = a_daemon_dies(&codex, timings(), closing, true, |_, _| true);
+        assert!(codex.root().join(&id).join("home/auth.json").exists());
+        the_next_daemon_finishes(&codex, &id, status);
+
+        // Codex is logging out.
+        let codex = StandIn::new("silent-logout");
+        let (id, _) = a_daemon_dies(&codex, timings(), closing, false, |_, _| {
+            codex.calls().contains(&"account/logout".to_string())
+        });
+        the_next_daemon_finishes(&codex, &id, status);
+
+        // The login is gone, and the list does not say so yet.
+        let codex = StandIn::new("ok");
+        let (id, _) = a_daemon_dies(&codex, timings(), closing, true, |_, _| true);
+        let instance = codex.root().join(&id);
+        fs::remove_file(instance.join("home/auth.json")).unwrap();
+        the_next_daemon_finishes(&codex, &id, status);
+
+        // A tab outlived it, and its Codex writes the login back when no
+        // daemon looks.
+        let codex = StandIn::new("ok");
+        let impatient = Timings {
+            tabs: Duration::from_millis(200),
+            ..timings()
+        };
+        let (id, _) = a_daemon_dies(&codex, impatient, closing, true, |service, _| {
+            let report = service.report().instances;
+            report.is_empty() || report[0].state == SignInState::SignedOut
+        });
+        let instance = codex.root().join(&id);
+        fs::create_dir_all(instance.join("home")).unwrap();
+        fs::write(instance.join("home/auth.json"), "{}").unwrap();
+        the_next_daemon_finishes(&codex, &id, status);
+    }
+}
+
+#[test]
+fn a_deletion_survives_the_daemon_at_each_step_of_its_own() {
+    for removed in [false, true] {
+        let codex = StandIn::new("ok");
+        let (id, _) = a_daemon_dies(&codex, timings(), delete, true, |_, _| true);
+        let instance = codex.root().join(&id);
+        // On its way out, or gone. Only the list still has it.
+        let leaving = codex.root().join(format!(".deleting-{id}"));
+        fs::rename(&instance, &leaving).unwrap();
+        if removed {
+            fs::remove_dir_all(&leaving).unwrap();
+        }
+        the_next_daemon_finishes(&codex, &id, MISSING_STATUS);
+        assert!(!leaving.exists());
+    }
+}
+
+#[test]
+fn whoever_asked_hears_that_the_next_daemon_failed() {
+    let codex = StandIn::new("ok");
+    let (id, person) = a_daemon_dies(&codex, timings(), sign_out, true, |_, _| true);
+    codex.set_mode("keeps-login");
+    // Nothing removes a directory in its place.
+    let login = codex.root().join(&id).join("home/auth.json");
+    fs::remove_file(&login).unwrap();
+    fs::create_dir(&login).unwrap();
+    a_runtime().block_on(async {
+        let service = codex.service();
+        let failure = eventually("the failure", || {
+            service.report().instances.remove(0).failure
+        })
+        .await;
+        assert_eq!(failure.requested_by, person);
+        assert!(failure.message.contains("It is still signed in there."));
+        // It is over, so the login can be used, and it can be asked for again.
+        assert!(service.is_usable(&id));
+        eventually("the list", || {
+            (!list_of(&codex).contains("closing")).then_some(())
+        })
+        .await;
+        service.stop().await;
+    });
+}
+
+#[tokio::test]
+async fn a_disk_that_takes_nothing_keeps_no_login() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    // Nothing can be written beside the list any more.
+    let root = lab.codex.root();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    lab.sign_out(&id).await.unwrap();
+    let report = lab
+        .until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    assert_eq!(report.failure, None);
+    assert!(!lab.auth_file(&id).exists());
+    some_checks().await;
+    assert!(list_of(&lab.codex).contains("signed_in_by"));
+    assert_eq!(lab.log.text().matches("could not be saved").count(), 1);
+    // The list learns of it when it can.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    eventually("the list", || {
+        (!list_of(&lab.codex).contains("signed_in_by")).then_some(())
+    })
+    .await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_deletion_that_the_list_does_not_take_is_still_one() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    let root = lab.codex.root();
+    let (list, aside) = (root.join("instances.json"), lab.codex.path("aside"));
+    // Neither read nor replaced.
+    fs::rename(&list, &aside).unwrap();
+    fs::create_dir_all(list.join("in the way")).unwrap();
+    lab.ask(delete(&id)).await.unwrap();
+    eventually("the deletion", || {
+        let instances = lab.service.report().instances;
+        assert!(instances.iter().all(|report| report.failure.is_none()));
+        instances.is_empty().then_some(())
+    })
+    .await;
+    assert!(!root.join(&id).exists());
+    let gone = lab.service.begin_launch(&id, Uuid::new_v4(), 1);
+    assert_eq!(gone.unwrap_err(), MISSING_STATUS);
+
+    fs::remove_dir_all(&list).unwrap();
+    fs::rename(&aside, &list).unwrap();
+    assert!(list_of(&lab.codex).contains(&id));
+    eventually("the list", || {
+        (!list_of(&lab.codex).contains(&id)).then_some(())
+    })
+    .await;
+    // The name is free again.
+    lab.add().await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_sign_out_does_not_wait_for_ever_for_a_codex_of_its_own() {
+    let impatient = Timings {
+        quiet: Duration::from_millis(200),
+        ..timings()
+    };
+    let lab = Lab::with("ok", impatient, "http://127.0.0.1:9/");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    some_checks().await;
+    lab.service.never_quiet_for_test(&id);
+    lab.sign_out(&id).await.unwrap();
+    let report = lab
+        .until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    assert_eq!(report.failure, None);
+    assert!(!lab.auth_file(&id).exists());
+    // Whatever that one was, it may still write.
+    fs::write(lab.auth_file(&id), "{}").unwrap();
+    eventually("the login to be removed again", || {
+        (!lab.auth_file(&id).exists()).then_some(())
+    })
+    .await;
+    assert_eq!(lab.report(&id).state, SignInState::SignedOut);
+    eventually("the sign-out to end", || {
+        (!list_of(&lab.codex).contains("closing")).then_some(())
+    })
+    .await;
+    // And it is over then.
+    lab.start_sign_in(&id).await;
+    lab.until(&id, |report| report.account.is_some()).await;
+    lab.finish().await;
+}
+
+/// The Codex in a pane host that nobody has taken over has the login, too. It
+/// hears of its end only when its terminal closes.
+#[tokio::test]
+async fn a_pane_host_of_nobody_ends_and_cannot_bring_the_login_back() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.codex.hosts.store(1, Ordering::SeqCst);
+    lab.sign_out(&id).await.unwrap();
+    lab.until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    assert_eq!(lab.codex.hosts.load(Ordering::SeqCst), 0, "it was ended");
+    fs::write(lab.auth_file(&id), "{}").unwrap();
+    eventually("the login to be removed again", || {
+        (!lab.auth_file(&id).exists()).then_some(())
+    })
+    .await;
+    assert_eq!(lab.report(&id).state, SignInState::SignedOut);
+    lab.finish().await;
+}
+
 /// A link in place of a directory could lead to the machine's own login.
 #[tokio::test]
 async fn a_linked_or_open_directory_is_neither_used_nor_followed() {
@@ -1156,25 +1579,75 @@ async fn a_linked_or_open_directory_is_neither_used_nor_followed() {
         .await;
     assert!(lab.service.begin_launch(&id, Uuid::new_v4(), 1).is_ok());
 
-    // Only the login is a link. Logging out would end the login it leads to.
+    // Only the login is a link. Logging out would end the login it leads to,
+    // so the link alone goes.
     fs::remove_file(home.join("auth.json")).unwrap();
     symlink(default_login.join("auth.json"), home.join("auth.json")).unwrap();
     assert!(lab.service.begin_launch(&id, Uuid::new_v4(), 1).is_err());
     let calls = lab.codex.calls().len();
     lab.sign_out(&id).await.unwrap();
-    let report = lab.until(&id, |report| report.failure.is_some()).await;
-    assert_eq!(report.state, SignInState::Unknown);
-    assert_eq!(
-        report.failure.unwrap().message,
-        "This Codex login's directory on zoo-005 is open to others or leads elsewhere, so nothing in it was touched. Delete the login instead."
-    );
-    lab.ask(delete(&id)).await.unwrap();
-    eventually("the deletion", || {
-        lab.service.report().instances.is_empty().then_some(())
-    })
-    .await;
+    let report = lab
+        .until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    assert_eq!((report.signed_in_by, report.failure), (None, None));
+    assert!(fs::symlink_metadata(home.join("auth.json")).is_err());
     assert!(default_login.join("auth.json").exists());
     assert_eq!(lab.codex.calls().len(), calls, "Codex never ran on it");
+    lab.finish().await;
+}
+
+/// To open the directory must not put a login beyond a sign-out, or hide whose
+/// it is: the server signs out by that when somebody loses access.
+#[tokio::test]
+async fn a_directory_open_to_others_can_be_signed_out() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    let paths = lab.service.paths(&id).unwrap();
+    let instance = paths.home.parent().unwrap().to_path_buf();
+    // Which one, how far, and whether Codex may run on what is in there.
+    for (dir, mode, codex_runs) in [
+        (&paths.home, 0o755, true),
+        (&instance, 0o750, true),
+        (&instance, 0o000, true),
+        (&paths.sqlite, 0o777, false),
+    ] {
+        let was = lab.report(&id);
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        let report = lab
+            .until(&id, |report| report.state == SignInState::Unknown)
+            .await;
+        assert_eq!(report.signed_in_by, Some(lab.person), "{mode:o}");
+        assert_eq!(report.signed_in_at, was.signed_in_at);
+        assert_eq!(report.account, was.account);
+        assert_eq!(report.limits, None);
+        assert!(!lab.service.is_usable(&id));
+        assert!(lab.service.begin_launch(&id, Uuid::new_v4(), 1).is_err());
+
+        // By the server, for somebody who lost access.
+        let log_outs = |lab: &Lab| {
+            let calls = lab.codex.calls();
+            calls
+                .iter()
+                .filter(|call| *call == "account/logout")
+                .count()
+        };
+        let before = log_outs(&lab);
+        lab.ask_as(None, sign_out(&id)).await.unwrap();
+        let report = lab
+            .until(&id, |report| report.state == SignInState::SignedOut)
+            .await;
+        assert_eq!((report.signed_in_by, report.failure), (None, None));
+        assert!(!lab.auth_file(&id).exists());
+        assert_eq!(log_outs(&lab) - before, codex_runs as usize, "{mode:o}");
+        for dir in [&instance, &paths.home, &paths.sqlite] {
+            assert_eq!(mode_of(dir), 0o700);
+        }
+        // It can be used again.
+        some_checks().await;
+        lab.start_sign_in(&id).await;
+        lab.until(&id, |report| report.account.is_some()).await;
+        assert!(lab.service.is_usable(&id));
+    }
     lab.finish().await;
 }
 
@@ -1208,6 +1681,182 @@ async fn a_login_that_apas_did_not_make_belongs_to_nobody_known() {
     fs::write(lab.auth_file(&id), "{}").unwrap();
     lab.until(&id, |report| report.account.is_some()).await;
     assert_eq!(asked(&lab), 2);
+    lab.finish().await;
+}
+
+/// Another login in the same place, as `codex login` in a tab leaves it.
+fn replace_login(lab: &Lab, id: &str) {
+    let new = lab.auth_file(id).with_file_name("new");
+    fs::write(&new, "{\"a\": 1}").unwrap();
+    fs::rename(&new, lab.auth_file(id)).unwrap();
+}
+
+fn times_asked_whose(lab: &Lab) -> usize {
+    let calls = lab.codex.calls();
+    calls.iter().filter(|call| *call == "account/read").count()
+}
+
+const OTHER_EMAIL: &str = "other-person@example.com";
+
+/// Codex refreshes a login every few days, and writes the file again.
+#[tokio::test]
+async fn a_refreshed_login_stays_that_persons() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    let (was, sign_in) = (lab.report(&id), sign_in_of(&lab.service, &id));
+    for in_place in [false, true] {
+        let asked = times_asked_whose(&lab);
+        if in_place {
+            fs::write(lab.auth_file(&id), "{\"refreshed\": true}").unwrap();
+        } else {
+            replace_login(&lab, &id);
+        }
+        eventually("Codex to be asked", || {
+            // At no moment is it nobody's.
+            assert_eq!(lab.report(&id), was);
+            (times_asked_whose(&lab) > asked && !lab.service.has_processes()).then_some(())
+        })
+        .await;
+        some_checks().await;
+        assert_eq!(lab.report(&id), was);
+        assert_eq!(
+            times_asked_whose(&lab),
+            asked + 1,
+            "once, not at every check"
+        );
+        // A tab from before stays adoptable.
+        assert_eq!(sign_in_of(&lab.service, &id), sign_in);
+    }
+
+    // While no daemon runs.
+    lab.service.stop().await;
+    replace_login(&lab, &id);
+    let asked = times_asked_whose(&lab);
+    let next = lab.codex.service();
+    eventually("Codex to be asked", || {
+        (times_asked_whose(&lab) > asked && !next.has_processes()).then_some(())
+    })
+    .await;
+    some_checks().await;
+    assert_eq!(next.report().instances, [was]);
+    assert_eq!(sign_in_of(&next, &id), sign_in);
+    next.stop().await;
+    // It is known now, also to the next one.
+    let asked = times_asked_whose(&lab);
+    let next = lab.codex.service();
+    some_checks().await;
+    assert_eq!(times_asked_whose(&lab), asked);
+    next.stop().await;
+    lab.finish().await;
+}
+
+/// Our own Codex can be the one that refreshes it, by being asked.
+#[tokio::test]
+async fn a_codex_that_refreshes_when_asked_is_not_asked_for_ever() {
+    let lab = Lab::new("refreshes");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    let (was, sign_in) = (lab.report(&id), sign_in_of(&lab.service, &id));
+    // Asking at the sign-in refreshed it already, so it was looked into once.
+    eventually("Codex to be asked", || {
+        (times_asked_whose(&lab) == 4 && !lab.service.has_processes()).then_some(())
+    })
+    .await;
+    some_checks().await;
+    let asked = times_asked_whose(&lab);
+    assert_eq!(asked, 4);
+    replace_login(&lab, &id);
+    eventually("Codex to be asked", || {
+        (times_asked_whose(&lab) >= asked + 3 && !lab.service.has_processes()).then_some(())
+    })
+    .await;
+    some_checks().await;
+    some_checks().await;
+    assert_eq!(times_asked_whose(&lab), asked + 3);
+    assert_eq!(lab.report(&id), was);
+    assert_eq!(sign_in_of(&lab.service, &id), sign_in);
+    lab.finish().await;
+}
+
+/// Otherwise the first person's name stays on it, and losing access signs the
+/// second one out.
+#[tokio::test]
+async fn another_login_in_the_same_place_is_not_that_persons() {
+    for (mode, email) in [("ok", Some(OTHER_EMAIL)), ("no-account", None)] {
+        for daemon_runs in [true, false] {
+            let lab = Lab::new("ok");
+            let id = lab.add_signed_in().await;
+            lab.until_sign_in_ended(&id).await;
+            let sign_in = sign_in_of(&lab.service, &id);
+            let (_, running) = lab.service.begin_launch(&id, Uuid::new_v4(), 7).unwrap();
+            let asked = times_asked_whose(&lab);
+
+            lab.codex.set_mode(mode);
+            fs::write(lab.codex.path("email"), OTHER_EMAIL).unwrap();
+            if !daemon_runs {
+                lab.service.stop().await;
+            }
+            replace_login(&lab, &id);
+            let service = if daemon_runs {
+                lab.service.clone()
+            } else {
+                lab.codex.service()
+            };
+            let report = eventually("the person to be forgotten", || {
+                let report = service.report().instances.remove(0);
+                report.signed_in_by.is_none().then_some(report)
+            })
+            .await;
+            assert_eq!(report.state, SignInState::SignedIn);
+            assert_eq!(report.signed_in_at, None);
+            let account = report.account;
+            assert_eq!(account.and_then(|account| account.email).as_deref(), email);
+            assert!(service.is_usable(&id));
+            // A process from before has the login that is gone.
+            let now = sign_in_of(&service, &id);
+            assert_ne!(now, sign_in);
+            assert_eq!(running.sign_in(), sign_in);
+
+            // That is settled, here and for the next daemon.
+            some_checks().await;
+            let asked_since = times_asked_whose(&lab) - asked;
+            assert_eq!(asked_since, if email.is_some() { 1 } else { 3 });
+            assert_eq!(sign_in_of(&service, &id), now);
+            service.stop().await;
+            let next = lab.codex.service();
+            assert_eq!(next.report().instances[0].signed_in_by, None);
+            assert_eq!(sign_in_of(&next, &id), now);
+            next.stop().await;
+            drop(running);
+            lab.finish().await;
+        }
+    }
+}
+
+/// A daemon that ends while it asks has no answer, which is not one.
+#[tokio::test]
+async fn a_daemon_that_ends_forgets_nobody() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    let sign_in = sign_in_of(&lab.service, &id);
+    lab.codex.set_mode("silent-account");
+    let asked = times_asked_whose(&lab);
+    replace_login(&lab, &id);
+    eventually("Codex to be asked", || {
+        (times_asked_whose(&lab) > asked).then_some(())
+    })
+    .await;
+    lab.service.stop().await;
+    assert_eq!(lab.report(&id).signed_in_by, Some(lab.person));
+    lab.codex.set_mode("ok");
+    let next = lab.codex.service();
+    some_checks().await;
+    let report = next.report().instances.remove(0);
+    assert_eq!(report.signed_in_by, Some(lab.person));
+    assert_eq!(sign_in_of(&next, &id), sign_in);
+    next.stop().await;
     lab.finish().await;
 }
 

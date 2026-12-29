@@ -47,6 +47,12 @@ fn durable_user_root_in(users: &Path, uid: u32, admin_uid: u32) -> Option<PathBu
     Some(user)
 }
 
+/// Where [`durable_user_root`] is, whether or not it is in order.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn durable_user_path() -> PathBuf {
+    Path::new(USERS_DIR).join(unsafe { libc::getuid() }.to_string())
+}
+
 pub(crate) fn durable_user_root() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let base = Path::new("/var/lib/apas");

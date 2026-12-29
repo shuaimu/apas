@@ -178,6 +178,10 @@ impl Processes {
         self.groups().running.is_empty()
     }
 
+    pub fn on_hold(&self) -> bool {
+        self.groups().holds > 0
+    }
+
     /// Let nothing start until the hold is dropped.
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.groups().holds += 1;

@@ -15,21 +15,30 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use shared::{
-    is_codex_instance_id, CodexAccountLabel, CodexDeviceCode, CodexInstanceAction,
-    CodexInstanceCommand, CodexInstanceReport, CodexMachineReport, CodexPendingSignIn,
-    CodexSignInFailure, CodexSignInState, DaemonToServer, UsageLimits,
+    is_codex_instance_id, CodexDeviceCode, CodexInstanceAction, CodexInstanceCommand,
+    CodexInstanceReport, CodexMachineReport, CodexPendingSignIn, CodexSignInFailure,
+    CodexSignInState, DaemonToServer, UsageLimits,
 };
 use tokio::sync::{broadcast, mpsc, watch, Notify};
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use super::app_server::{self, AppServer, CodexError, Processes};
-use super::storage::{new_sign_in, ChangeError, InstanceDir, Record, Storage, Unavailable};
-use super::{CodexInstancePaths, InstanceEvent, TabLease, MISSING_STATUS, SIGNED_OUT_STATUS};
+use super::storage::{
+    new_sign_in, Accepted, Access, ChangeError, Closing, InstanceDir, LoginFile, Record, Storage,
+    Unavailable,
+};
+use super::{
+    CodexInstancePaths, InstanceEvent, TabLease, MISSING_STATUS, SIGNED_OUT_STATUS,
+    UNAVAILABLE_STATUS,
+};
 
 /// How many events a slow project may fall behind before it misses one.
 const EVENT_CAPACITY: usize = 64;
 /// How many requests are remembered, to answer a repeated one as the first.
 const REMEMBERED_REQUESTS: usize = 100;
+/// How often Codex is asked whose login it has, before it counts as unknown.
+const ACCOUNT_ATTEMPTS: usize = 3;
 
 pub(super) struct Timings {
     /// For Codex to start and answer. A loaded machine took 19 seconds.
@@ -40,6 +49,10 @@ pub(super) struct Timings {
     pub close: Duration,
     /// How long a sign-out waits for the instance's tabs to end.
     pub tabs: Duration,
+    /// How long it then waits for this module's own Codex to end.
+    pub quiet: Duration,
+    /// How long a Codex that was ended from outside can still write its login.
+    pub settle: Duration,
     /// How often the tabs that have not ended are told again.
     pub remind: Duration,
     /// How often the login files are looked for.
@@ -55,6 +68,8 @@ impl Default for Timings {
             code_lifetime: Duration::from_secs(15 * 60),
             close: Duration::from_secs(5),
             tabs: Duration::from_secs(15),
+            quiet: Duration::from_secs(30),
+            settle: Duration::from_secs(10),
             remind: Duration::from_secs(2),
             check: Duration::from_secs(5),
             retry: Duration::from_secs(5 * 60),
@@ -68,6 +83,9 @@ pub(super) struct Settings {
     pub storage: Box<dyn Fn() -> Result<Storage, Unavailable> + Send + Sync>,
     /// The Codex to run. Blocking.
     pub program: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Ends the pane hosts on an instance that no project has, and says how
+    /// many there were. Blocking.
+    pub end_hosts: Arc<dyn Fn(&str) -> usize + Send + Sync>,
     pub usage_url: String,
     pub timings: Timings,
 }
@@ -91,6 +109,9 @@ struct Inner {
     /// Look at the login files now rather than at the next tick.
     look_now: Notify,
     processes: Arc<Processes>,
+    /// Held while an entry is written down, so that an older state never
+    /// replaces a newer one.
+    saving: tokio::sync::Mutex<()>,
     requests: OnceLock<mpsc::UnboundedSender<Request>>,
 }
 
@@ -107,32 +128,41 @@ struct State {
     stopping: bool,
     entries: Vec<Entry>,
     next_lease: u64,
+    /// The tabs of instances that were known before the list could not be
+    /// read any more.
+    waiting_leases: HashMap<String, Leases>,
 }
+
+type Leases = HashMap<u64, (Uuid, u32)>;
 
 /// What the last look at an instance's directory found.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Found {
     Login,
     NoLogin,
-    /// A directory is a link or open to others, or the login is a link. It is
+    /// A directory is open to others. It is not used until a sign-out has
+    /// closed it.
+    Open,
+    /// A directory or the login is a link, or a directory is missing. It is
     /// not used, because it may lead to the Default login.
-    NotPrivate,
+    Elsewhere,
 }
 
 fn look(dir: &InstanceDir) -> Found {
-    if !dir.is_private() {
-        Found::NotPrivate
-    } else if dir.login_stored() {
-        Found::Login
-    } else {
-        Found::NoLogin
+    match dir.access() {
+        Access::Open => Found::Open,
+        Access::Elsewhere | Access::Missing => Found::Elsewhere,
+        Access::Private if dir.login_is_a_link() => Found::Elsewhere,
+        Access::Private if dir.login_stored() => Found::Login,
+        Access::Private => Found::NoLogin,
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Closing {
-    SignOut,
-    Delete,
+/// The same, and which file a login is in.
+fn look_closely(dir: &InstanceDir) -> (Found, Option<LoginFile>) {
+    let found = look(dir);
+    let file = (found == Found::Login).then(|| dir.login_file());
+    (found, file.flatten())
 }
 
 impl Closing {
@@ -156,8 +186,12 @@ pub(super) struct Entry {
     record: Record,
     dir: InstanceDir,
     found: Found,
-    /// The list on disk has this record's `sign_in`.
-    sign_in_stored: bool,
+    /// The list on disk does not have this record yet, and whether that was
+    /// said in the log.
+    unsaved: bool,
+    save_failed: bool,
+    /// A sign-out or a deletion is at work. `record.closing` is there longer:
+    /// from its acceptance until nothing can bring the login back.
     closing: Option<Closing>,
     sign_in: Option<SignIn>,
     failure: Option<CodexSignInFailure>,
@@ -168,14 +202,19 @@ pub(super) struct Entry {
     /// The private Codex that is being asked this. A sign-out ends it first,
     /// by setting this to true, because it holds the login too.
     asking: Option<watch::Sender<bool>>,
+    /// The task of `sign_in` or `asking`.
+    codex_task: Option<AbortHandle>,
     /// Counts up whenever the login may have changed. What was read about an
     /// earlier one is then thrown away.
     login: u64,
-    leases: HashMap<u64, (Uuid, u32)>,
-    /// A tab outlived the sign-out. Its Codex can still write the login back,
-    /// so whatever appears is removed until that tab has ended.
+    leases: Leases,
+    /// A Codex may have outlived the sign-out, and can still write the login
+    /// back. So whatever appears is removed until the tabs have ended, and
+    /// until `sweep_until`.
     sweeping: bool,
-    /// Deleted, and kept only while `sweeping`.
+    /// For a Codex that is not counted in.
+    sweep_until: Option<Instant>,
+    /// Deleted, and kept only while `sweeping`, or until the list says so too.
     deleted: bool,
     /// The server does not get to sign it out again before this.
     retry_after: Option<Instant>,
@@ -185,10 +224,11 @@ impl Entry {
     fn new(record: Record, dir: InstanceDir, found: Found) -> Self {
         let limits = (found == Found::Login).then(|| dir.read_limits()).flatten();
         Self {
-            sign_in_stored: record.sign_in.is_some(),
             record,
             dir,
             found,
+            unsaved: false,
+            save_failed: false,
             closing: None,
             sign_in: None,
             failure: None,
@@ -196,9 +236,11 @@ impl Entry {
             fetching_limits: false,
             asked_account: false,
             asking: None,
+            codex_task: None,
             login: 0,
-            leases: HashMap::new(),
+            leases: Leases::new(),
             sweeping: false,
+            sweep_until: None,
             deleted: false,
             retry_after: None,
         }
@@ -208,8 +250,8 @@ impl Entry {
     fn refuses_launch(&self) -> Option<&'static str> {
         if self.deleted {
             Some(MISSING_STATUS)
-        } else if let Some(closing) = self.closing {
-            Some(closing.status())
+        } else if let Some(closing) = &self.record.closing {
+            Some(closing.what.status())
         } else if self.found != Found::Login {
             Some(SIGNED_OUT_STATUS)
         } else {
@@ -238,15 +280,16 @@ impl Entry {
     /// Which login this is, for a tab's lease. A login that appeared without
     /// APAS gets its text here, when the first one asks.
     fn which_sign_in(&mut self) -> &str {
-        let stored = &mut self.sign_in_stored;
+        let unsaved = &mut self.unsaved;
         self.record.sign_in.get_or_insert_with(|| {
-            *stored = false;
+            *unsaved = true;
             new_sign_in()
         })
     }
 
     fn login_is_gone(&mut self, found: Found) {
         self.record.forget_login();
+        self.unsaved = true;
         self.found = found;
         self.limits = None;
         self.asked_account = false;
@@ -255,17 +298,20 @@ impl Entry {
 
     fn report(&self) -> CodexInstanceReport {
         let signed_in = self.found == Found::Login;
+        // The server signs a person who lost access out by what is said here.
+        // To open the directory to others must not be a way around that.
+        let maybe = self.found != Found::NoLogin;
         CodexInstanceReport {
             instance_id: self.record.id.clone(),
             name: self.record.name.clone(),
             state: match self.found {
                 Found::Login => CodexSignInState::SignedIn,
                 Found::NoLogin => CodexSignInState::SignedOut,
-                Found::NotPrivate => CodexSignInState::Unknown,
+                Found::Open | Found::Elsewhere => CodexSignInState::Unknown,
             },
-            signed_in_by: self.record.signed_in_by.filter(|_| signed_in),
-            signed_in_at: self.record.signed_in_at.clone().filter(|_| signed_in),
-            account: self.record.account.clone().filter(|_| signed_in),
+            signed_in_by: self.record.signed_in_by.filter(|_| maybe),
+            signed_in_at: self.record.signed_in_at.clone().filter(|_| maybe),
+            account: self.record.account.clone().filter(|_| maybe),
             pending: self
                 .sign_in
                 .as_ref()
@@ -289,6 +335,20 @@ enum SignInEnd {
     NotStored,
     NotRecorded(ChangeError),
     Codex(CodexError),
+}
+
+/// Why a login is still there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotRemoved {
+    /// A directory is a link. Nothing behind it was touched.
+    LeadsElsewhere,
+    Io(ErrorKind),
+}
+
+impl From<std::io::Error> for NotRemoved {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.kind())
+    }
 }
 
 impl From<CodexError> for SignInEnd {
@@ -330,6 +390,7 @@ impl Service {
                 .unwrap_or_else(|| "this machine".to_string()),
             storage: Box::new(Storage::for_this_machine),
             program: Arc::new(app_server::installed_program),
+            end_hosts: Arc::new(super::hosts::end_on),
             usage_url: crate::usage::CODEX_USAGE_API_URL.to_string(),
             timings: Timings::default(),
         })
@@ -344,11 +405,13 @@ impl Service {
                 stopping: false,
                 entries: Vec::new(),
                 next_lease: 0,
+                waiting_leases: HashMap::new(),
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             changed: watch::channel(0).0,
             look_now: Notify::new(),
             processes: Arc::default(),
+            saving: tokio::sync::Mutex::new(()),
             requests: OnceLock::new(),
         }));
         service.load();
@@ -372,7 +435,8 @@ impl Service {
     }
 
     /// Read the list and the directories. Entries this process already has
-    /// keep their tabs.
+    /// keep their tabs. The daemon then finishes what an earlier one accepted
+    /// and did not finish.
     fn load(&self) {
         let in_charge = self.state().in_charge;
         let found = (self.0.settings.storage)().and_then(|storage| {
@@ -382,6 +446,15 @@ impl Service {
             let list = storage.list()?;
             Ok((storage, list))
         });
+        if let (true, Ok((storage, _))) = (in_charge, &found) {
+            if let Some(left_out) = &storage.left_out {
+                tracing::warn!(
+                    used = %storage.root().display(),
+                    left_out = %left_out.display(),
+                    "this machine has Codex instances in two places; those left out stay signed in and cannot be used or signed out from APAS"
+                );
+            }
+        }
         let (storage, loaded) = match found {
             Ok((storage, list)) => {
                 let loaded = list
@@ -396,21 +469,44 @@ impl Service {
             }
             Err(unavailable) => (Err(unavailable), Vec::new()),
         };
-        let mut state = self.state();
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let mut leases = std::mem::take(&mut state.waiting_leases);
+        for entry in state.entries.drain(..) {
+            leases.insert(entry.record.id, entry.leases);
+        }
         state.storage = storage;
-        let mut known: HashMap<String, Entry> = state
-            .entries
-            .drain(..)
-            .map(|entry| (entry.record.id.clone(), entry))
-            .collect();
         state.entries = loaded;
         for entry in &mut state.entries {
-            if let Some(known) = known.remove(&entry.record.id) {
-                entry.leases = known.leases;
+            entry.leases = leases.remove(&entry.record.id).unwrap_or_default();
+        }
+        if state.storage.is_err() {
+            state.waiting_leases = leases;
+        }
+        let mut unfinished = Vec::new();
+        if in_charge {
+            for entry in &mut state.entries {
+                if let Some(accepted) = entry.record.closing.clone() {
+                    entry.closing = Some(accepted.what);
+                    unfinished.push((entry.record.id.clone(), entry.dir.clone(), accepted));
+                }
             }
         }
-        drop(state);
+        drop(guard);
         self.changed();
+        for (id, dir, accepted) in unfinished {
+            tracing::info!(instance_id = %id, "finishing what an earlier daemon began: a Codex instance is signed out or deleted");
+            tokio::spawn(self.clone().close(id, dir, accepted));
+        }
+    }
+
+    /// The status of a tab on an instance that is not known here.
+    fn not_known(&self) -> &'static str {
+        match self.state().storage {
+            Ok(_) => MISSING_STATUS,
+            // It may well be there.
+            Err(_) => UNAVAILABLE_STATUS,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -461,7 +557,7 @@ impl Service {
                 Some(status) => Err(status),
                 None => Ok(entry.dir.clone()),
             })
-            .unwrap_or(Err(MISSING_STATUS))?;
+            .unwrap_or_else(|| Err(self.not_known()))?;
         // What is known can be some seconds old. A tab that starts without a
         // login would ask its person for one.
         let found = look(&dir);
@@ -497,6 +593,11 @@ impl Service {
     }
 
     pub(super) fn tab_ended(&self, instance_id: &str, lease: u64) {
+        let mut state = self.state();
+        if let Some(leases) = state.waiting_leases.get_mut(instance_id) {
+            leases.remove(&lease);
+        }
+        drop(state);
         let last_of_a_sign_out = self
             .with(instance_id, |entry| {
                 entry.leases.remove(&lease);
@@ -724,6 +825,7 @@ impl Service {
     async fn rename(&self, id: String, name: String) -> Result<String, String> {
         let storage = self.storage()?;
         self.known(&id)?;
+        let _in_order = self.0.saving.lock().await;
         let hostname = self.hostname().to_string();
         let renamed = {
             let id = id.clone();
@@ -748,8 +850,14 @@ impl Service {
         let (cancel, cancelled) = watch::channel(false);
         let dir = self
             .with(&id, |entry| {
-                if entry.closing.is_some() {
-                    return Err("This Codex login is being signed out. Try again in a moment.");
+                if entry.closing.is_some() || entry.record.closing.is_some() {
+                    return Err(if entry.sweeping {
+                        // Its Codex still has the earlier login and could
+                        // write it over the new one.
+                        "Something that used the earlier login is still ending. Try again in a moment."
+                    } else {
+                        "This Codex login is being signed out. Try again in a moment."
+                    });
                 }
                 if let Some(under_way) = &entry.sign_in {
                     return Err(if *under_way.cancel.borrow() {
@@ -761,12 +869,13 @@ impl Service {
                 if found == Found::Login {
                     return Err("This Codex login is already signed in. Sign it out first.");
                 }
-                if found == Found::NotPrivate {
-                    return Err("This Codex login's directory is open to others or leads elsewhere, so it is not used. Delete the login and add another.");
+                if found == Found::Open {
+                    return Err("This Codex login's directory is open to others, so it is not used. Sign it out first, which closes the directory.");
+                }
+                if found == Found::Elsewhere {
+                    return Err("This Codex login's directory leads elsewhere or is incomplete, so it is not used. Delete the login and add another.");
                 }
                 if entry.sweeping || entry.asking.is_some() {
-                    // Its Codex still has the earlier login and could write it
-                    // over the new one.
                     return Err(
                         "Something that used the earlier login is still ending. Try again in a moment.",
                     );
@@ -781,7 +890,8 @@ impl Service {
             })
             .unwrap_or_else(|| Err("This Codex login no longer exists."))?;
         self.changed();
-        tokio::spawn(self.clone().sign_in(id.clone(), dir, person, cancelled));
+        let task = tokio::spawn(self.clone().sign_in(id.clone(), dir, person, cancelled));
+        self.with(&id, |entry| entry.codex_task = Some(task.abort_handle()));
         Ok(id)
     }
 
@@ -806,8 +916,12 @@ impl Service {
         closing: Closing,
         requested_by: Option<Uuid>,
     ) -> Result<String, String> {
-        let storage = self.storage()?;
+        self.storage()?;
         let found = self.look_again(&id).await?;
+        let accepted = Accepted {
+            what: closing,
+            requested_by,
+        };
         let dir = self
             .with(&id, |entry| {
                 if entry.closing.is_some() {
@@ -826,16 +940,19 @@ impl Service {
                     return Err("This login could not be removed a moment ago.");
                 }
                 entry.closing = Some(closing);
+                entry.record.closing = Some(accepted.clone());
+                entry.unsaved = true;
                 entry.failure = None;
                 entry.cancel_all();
                 Ok(entry.dir.clone())
             })
             .unwrap_or_else(|| Err("This Codex login no longer exists."))?;
         self.changed();
-        tokio::spawn(
-            self.clone()
-                .close(storage, id.clone(), dir, closing, requested_by),
-        );
+        // Before it is accepted, so that it is done also when this daemon ends
+        // now. A disk that cannot be written to does not keep a login: then it
+        // is done without that.
+        self.save(&id).await;
+        tokio::spawn(self.clone().close(id.clone(), dir, accepted));
         Ok(id)
     }
 
@@ -884,15 +1001,15 @@ impl Service {
             blocking(move || look(&dir) == Found::Login).await
         };
         if left_behind {
-            if let Err(kind) = self.take_login_away(&id, &dir).await {
-                tracing::warn!(instance_id = %id, %kind, "an unwanted Codex login could not be removed");
+            if self.take_login_away(&id, &dir).await.is_err() {
+                tracing::warn!(instance_id = %id, "an unwanted Codex login could not be removed");
             }
         }
-        self.forget_login_on_disk(&id).await;
         let found = blocking(move || look(&dir)).await;
+        self.with(&id, |entry| entry.login_is_gone(found));
+        self.save(&id).await;
         self.with(&id, |entry| {
             entry.sign_in = None;
-            entry.login_is_gone(found);
             entry.failure = failure.map(|message| CodexSignInFailure {
                 requested_by: person,
                 message,
@@ -968,8 +1085,31 @@ impl Service {
                     }
                     () = cancelled(cancel) => None,
                 };
-                self.record_account(id, login, account).await;
+                let same = |entry: &Entry| entry.login == login && entry.found == Found::Login;
+                self.with(id, |entry| {
+                    if same(entry) {
+                        // Without an answer it is asked once more, while this
+                        // is certain to be the login of that person.
+                        entry.asked_account = account.is_some();
+                        entry.record.account = account;
+                        entry.unsaved = true;
+                    }
+                });
+                self.changed();
                 server.close(self.timings().close).await;
+                // This Codex may have refreshed the login already. With an
+                // account that can be told later. Without one it has to be
+                // taken for that person's now, seconds after the sign-in.
+                let (_, file) = {
+                    let dir = dir.clone();
+                    blocking(move || look_closely(&dir)).await
+                };
+                self.with(id, |entry| {
+                    if same(entry) && file.is_some() && entry.record.account.is_none() {
+                        entry.record.login_file = file;
+                    }
+                });
+                self.save(id).await;
                 self.with(id, |entry| entry.asking = None);
                 self.changed();
                 Ok(())
@@ -997,40 +1137,45 @@ impl Service {
         person: Uuid,
         cancel: &watch::Receiver<bool>,
     ) -> Result<u64, SignInEnd> {
-        let stored = {
+        let (found, file) = {
             let dir = dir.clone();
             blocking(move || {
                 // The limits of an earlier login.
                 dir.remove_limits();
-                look(&dir) == Found::Login
+                look_closely(&dir)
             })
             .await
         };
-        if !stored {
+        if found != Found::Login {
             return Err(SignInEnd::NotStored);
         }
-        let signed_in_at = super::now();
-        let note = {
-            let signed_in_at = signed_in_at.clone();
-            let sign_in = new_sign_in();
-            move |record: &mut Record| {
-                record.signed_in_by = Some(person);
-                record.signed_in_at = Some(signed_in_at);
-                record.account = None;
-                record.sign_in = Some(sign_in);
-            }
-        };
-        self.change_on_disk(id, note.clone())
-            .await
-            .map_err(SignInEnd::NotRecorded)?;
+        let _in_order = self.0.saving.lock().await;
+        let record = self.with(id, |entry| {
+            let mut record = entry.record.clone();
+            record.signed_in_by = Some(person);
+            record.signed_in_at = Some(super::now());
+            record.account = None;
+            record.sign_in = Some(new_sign_in());
+            record.login_file = file;
+            // A sign-out that came meanwhile is written down after this.
+            (record.closing.is_none()).then_some(record)
+        });
+        let record = record.flatten().ok_or(SignInEnd::Cancelled)?;
+        let storage = self.state().storage.clone();
+        if let Ok(storage) = storage {
+            let record = record.clone();
+            blocking(move || storage.save(record))
+                .await
+                .map_err(SignInEnd::NotRecorded)?;
+        }
         let login = self.with(id, |entry| {
             // Under the lock that a cancellation takes: either it came
             // before, or it finds no sign-in to cancel.
             if *cancel.borrow() {
                 return None;
             }
-            note(&mut entry.record);
-            entry.sign_in_stored = true;
+            entry.record = record;
+            entry.unsaved = false;
             entry.asking = entry.sign_in.take().map(|sign_in| sign_in.cancel);
             entry.found = Found::Login;
             entry.limits = None;
@@ -1042,112 +1187,93 @@ impl Service {
         login.flatten().ok_or(SignInEnd::Cancelled)
     }
 
-    async fn record_account(&self, id: &str, login: u64, account: Option<CodexAccountLabel>) {
-        let Some(account) = account else { return };
-        let same = self
-            .with(id, |entry| {
-                let same = entry.login == login && entry.found == Found::Login;
-                if same {
-                    entry.record.account = Some(account.clone());
-                }
-                same
-            })
-            .unwrap_or(false);
-        if !same {
-            return;
-        }
-        self.changed();
-        if let Err(error) = self
-            .change_on_disk(id, move |record| record.account = Some(account))
-            .await
-        {
-            self.log_not_saved(id, &error);
-        }
-    }
-
     // ---- Sign-out and delete -------------------------------------------
 
-    async fn close(
-        self,
-        storage: Storage,
-        id: String,
-        dir: InstanceDir,
-        closing: Closing,
-        requested_by: Option<Uuid>,
-    ) {
+    /// Do what was accepted. Every step can be repeated: the next daemon starts
+    /// from the beginning when this one ends on the way.
+    async fn close(self, id: String, dir: InstanceDir, accepted: Accepted) {
+        let Accepted { what, requested_by } = accepted;
         // No new tab starts any more. Only when the running ones have ended
         // can no Codex write the login back.
-        self.end_tabs(&id, closing.status()).await;
-        self.wait_until_quiet(&id).await;
+        self.end_tabs(&id, what.status()).await;
+        let hosts = {
+            let end_hosts = self.0.settings.end_hosts.clone();
+            let id = id.clone();
+            blocking(move || end_hosts(&id)).await
+        };
+        let quiet = self.wait_until_quiet(&id).await;
         let mut removed = self.take_login_away(&id, &dir).await;
-        if closing == Closing::Delete && removed == Err(ErrorKind::PermissionDenied) {
-            let dir = dir.clone();
-            if blocking(move || !dir.is_private()).await {
-                // Its login, if it is in there and not behind a link, goes
-                // with the directory.
-                removed = Ok(());
-            }
-        }
         if removed.is_ok() {
-            self.forget_login_on_disk(&id).await;
             {
                 let dir = dir.clone();
                 blocking(move || dir.remove_limits()).await;
             }
             self.with(&id, |entry| entry.login_is_gone(Found::NoLogin));
-            if closing == Closing::Delete {
-                let id = id.clone();
-                removed =
-                    blocking(move || storage.delete(&id))
-                        .await
-                        .map_err(|error| match error {
-                            ChangeError::Io(kind) => kind,
-                            ChangeError::Refused(_) => ErrorKind::Other,
-                        });
-            }
         }
-        let found = blocking(move || look(&dir)).await;
-        let failure = removed.err().map(|kind| {
-            tracing::warn!(instance_id = %id, %kind, "a Codex instance could not be signed out or deleted");
-            match closing {
-                Closing::SignOut if found == Found::NotPrivate => format!(
-                    "This Codex login's directory on {} is open to others or leads elsewhere, so nothing in it was touched. Delete the login instead.",
-                    self.hostname()
+        if what == Closing::Delete && matches!(removed, Ok(()) | Err(NotRemoved::LeadsElsewhere)) {
+            // Links go with the directory, and what they lead to stays.
+            let storage = self.state().storage.clone();
+            let id = id.clone();
+            removed = blocking(move || match storage {
+                Ok(storage) => storage.remove(&id).map_err(NotRemoved::from),
+                Err(_) => Err(NotRemoved::Io(ErrorKind::NotFound)),
+            })
+            .await;
+        }
+        let found = {
+            let dir = dir.clone();
+            blocking(move || look(&dir)).await
+        };
+        let failure = removed.err().map(|why| {
+            let hostname = self.hostname();
+            let kind = match why {
+                NotRemoved::LeadsElsewhere => "it leads elsewhere".to_string(),
+                NotRemoved::Io(kind) => kind.to_string(),
+            };
+            tracing::warn!(instance_id = %id, why = %kind, "a Codex instance could not be signed out or deleted");
+            match (what, why) {
+                (Closing::SignOut, NotRemoved::LeadsElsewhere) => format!(
+                    "This Codex login's directory on {hostname} leads elsewhere, so nothing in it was touched. Delete the login instead."
                 ),
-                Closing::SignOut => format!(
-                    "The stored login could not be removed from {} ({kind}). It is still signed in there.",
-                    self.hostname()
+                (Closing::SignOut, _) => format!(
+                    "The stored login could not be removed from {hostname} ({kind}). It is still signed in there."
                 ),
-                Closing::Delete => format!(
-                    "This Codex login could not be deleted from {} ({kind}).",
-                    self.hostname()
+                (Closing::Delete, _) => format!(
+                    "This Codex login could not be deleted from {hostname} ({kind})."
                 ),
             }
         });
-        let retry_after = Instant::now() + self.timings().retry;
+        let now = Instant::now();
         self.with(&id, |entry| {
             entry.closing = None;
-            entry.sweeping = !entry.leases.is_empty();
             match failure {
                 Some(message) => {
+                    // The person hears of it and can ask again.
+                    entry.record.closing = None;
                     entry.found = found;
                     entry.login += 1;
                     entry.sweeping = false;
-                    entry.retry_after = Some(retry_after);
+                    entry.retry_after = Some(now + self.timings().retry);
                     entry.failure = requested_by.map(|requested_by| CodexSignInFailure {
                         requested_by,
                         message,
                     });
                 }
                 None => {
+                    // One that this did not see end can write once more.
+                    entry.sweep_until = (hosts > 0 || !quiet).then(|| now + self.timings().settle);
+                    entry.sweeping = !entry.leases.is_empty() || entry.sweep_until.is_some();
                     entry.retry_after = None;
-                    entry.deleted = closing == Closing::Delete;
+                    entry.deleted = what == Closing::Delete;
+                    if !entry.sweeping {
+                        entry.record.closing = None;
+                    }
                 }
             }
+            entry.unsaved = true;
         });
-        self.state()
-            .entries
-            .retain(|entry| !entry.deleted || entry.sweeping);
+        self.changed();
+        self.save(&id).await;
         self.changed();
     }
 
@@ -1186,37 +1312,64 @@ impl Service {
     }
 
     /// Wait for the cancelled private Codex processes to end. They have limits
-    /// of their own.
-    async fn wait_until_quiet(&self, id: &str) {
+    /// of their own, and one that keeps none of them is ended here. Whether
+    /// that was not necessary.
+    async fn wait_until_quiet(&self, id: &str) -> bool {
         let mut changes = self.changes();
-        loop {
-            changes.mark_unchanged();
-            if self.with(id, |entry| entry.is_quiet()) != Some(false) {
-                return;
+        let quiet = async {
+            loop {
+                changes.mark_unchanged();
+                if self.with(id, |entry| entry.is_quiet()) != Some(false)
+                    || changes.changed().await.is_err()
+                {
+                    return;
+                }
             }
-            if changes.changed().await.is_err() {
-                return;
-            }
+        };
+        if tokio::time::timeout(self.timings().quiet, quiet)
+            .await
+            .is_ok()
+        {
+            return true;
         }
+        tracing::warn!(instance_id = %id, "a private Codex on a Codex instance did not end in time and is ended");
+        self.with(id, |entry| {
+            if let Some(task) = entry.codex_task.take() {
+                // Its Codex ends with it.
+                task.abort();
+            }
+            entry.sign_in = None;
+            entry.asking = None;
+        });
+        self.changed();
+        false
     }
 
     /// Log out through Codex, so that OpenAI hears of it, and then make sure
     /// that the login file is gone. Only the second decides the outcome.
-    async fn take_login_away(&self, id: &str, dir: &InstanceDir) -> Result<(), ErrorKind> {
-        let (found, background_server) = {
+    async fn take_login_away(&self, id: &str, dir: &InstanceDir) -> Result<(), NotRemoved> {
+        let prepared = {
             let dir = dir.clone();
             blocking(move || {
-                let found = look(&dir);
-                let background_server = found != Found::NotPrivate
-                    && app_server::has_background_server(&dir.paths().home);
-                (found, background_server)
+                let others_could_write = match dir.access() {
+                    Access::Private => false,
+                    Access::Open => dir.close_to_others()?,
+                    // Never follow a link to someone else's login.
+                    Access::Elsewhere => return Err(NotRemoved::LeadsElsewhere),
+                    Access::Missing => return Ok((false, false)),
+                };
+                // Codex does what a configuration in its home says, and
+                // follows a login that is a link. So it is not started where
+                // somebody else can have put one, and the file goes without it.
+                let may_run = !others_could_write && !dir.login_is_a_link();
+                Ok((
+                    may_run && dir.login_stored(),
+                    may_run && app_server::has_background_server(&dir.paths().home),
+                ))
             })
             .await
         };
-        if found == Found::NotPrivate {
-            // Never follow a link to someone else's login.
-            return Err(ErrorKind::PermissionDenied);
-        }
+        let (log_out, background_server) = prepared?;
         if background_server {
             let stopped = match self.program().await {
                 Some(program) => {
@@ -1234,7 +1387,7 @@ impl Service {
                 tracing::warn!(instance_id = %id, kind = error.kind(), "Codex's background server may still run");
             }
         }
-        if found == Found::Login {
+        if log_out {
             let log_out = async {
                 let mut server = self.start_codex(dir).await?;
                 server.log_out().await?;
@@ -1252,9 +1405,9 @@ impl Service {
         }
         let dir = dir.clone();
         blocking(move || {
-            dir.remove_login().map_err(|error| error.kind())?;
+            dir.remove_login()?;
             if dir.login_stored() {
-                return Err(ErrorKind::Other);
+                return Err(NotRemoved::Io(ErrorKind::Other));
             }
             Ok(())
         })
@@ -1277,6 +1430,9 @@ impl Service {
 
     /// Compare what is known with what is there.
     pub(super) async fn check(&self) {
+        if self.state().stopping {
+            return;
+        }
         if self.state().storage.is_err() {
             // The machine may have been set up meanwhile, as the reason asks.
             let service = self.clone();
@@ -1290,9 +1446,10 @@ impl Service {
             dir: InstanceDir,
             login: u64,
             sweep: bool,
-            tabs_ended: bool,
+            nothing_runs: bool,
             deleted: bool,
         }
+        let now = Instant::now();
         let targets: Vec<Target> = self
             .state()
             .entries
@@ -1304,7 +1461,8 @@ impl Service {
                 dir: entry.dir.clone(),
                 login: entry.login,
                 sweep: entry.sweeping,
-                tabs_ended: entry.leases.is_empty(),
+                nothing_runs: entry.leases.is_empty()
+                    && entry.sweep_until.is_none_or(|until| until <= now),
                 deleted: entry.deleted,
             })
             .collect();
@@ -1314,77 +1472,57 @@ impl Service {
                 .map(|target| {
                     if target.deleted {
                         target.dir.remove_all();
-                    } else if target.sweep && target.dir.is_private() {
+                    } else if target.sweep {
+                        // Not through a link.
                         let _ = target.dir.remove_login();
                     }
-                    let found = look(&target.dir);
+                    let found = look_closely(&target.dir);
                     (target, found)
                 })
                 .collect::<Vec<_>>()
         })
         .await;
-        for (target, found) in looked {
-            if target.sweep {
-                if target.tabs_ended {
-                    // They had ended before that last removal, so nothing
-                    // comes back now.
-                    self.with(&target.id, |entry| {
-                        entry.sweeping = false;
-                        entry.found = found;
-                    });
-                    self.state()
-                        .entries
-                        .retain(|entry| !entry.deleted || entry.sweeping);
-                    self.changed();
-                } else {
-                    let status = if target.deleted {
-                        MISSING_STATUS
-                    } else {
-                        SIGNED_OUT_STATUS
-                    };
-                    self.tell_tabs(&target.id, status);
-                }
-                continue;
-            }
-            self.apply(&target.id, target.login, found).await;
-            self.store_sign_in(&target.id).await;
-        }
-    }
-
-    /// Write down which login this is, if it appeared without APAS. Until that
-    /// succeeds, a later daemon makes up another text, and a process from
-    /// before is not taken over.
-    async fn store_sign_in(&self, id: &str) {
-        let unstored = self.with(id, |entry| {
-            let wanted = entry.found == Found::Login
-                && entry.sign_in.is_none()
-                && entry.closing.is_none()
-                && !entry.sweeping;
-            let sign_in = wanted.then(|| entry.which_sign_in().to_string());
-            sign_in.filter(|_| !entry.sign_in_stored)
-        });
-        let Some(sign_in) = unstored.flatten() else {
-            return;
-        };
-        let stored = {
-            let sign_in = sign_in.clone();
-            self.change_on_disk(id, move |record| record.sign_in = Some(sign_in))
-                .await
-        };
-        match stored {
-            Ok(()) => {
-                self.with(id, |entry| {
-                    entry.sign_in_stored = entry.record.sign_in.as_ref() == Some(&sign_in);
+        for (target, (found, file)) in looked {
+            if target.sweep && target.nothing_runs {
+                // It had ended before that last removal, so nothing comes
+                // back now, and what was accepted is done.
+                self.with(&target.id, |entry| {
+                    entry.sweeping = false;
+                    entry.sweep_until = None;
+                    entry.record.closing = None;
+                    entry.unsaved = true;
+                    entry.found = found;
                 });
+                self.changed();
+            } else if target.sweep {
+                let status = if target.deleted {
+                    MISSING_STATUS
+                } else {
+                    SIGNED_OUT_STATUS
+                };
+                self.tell_tabs(&target.id, status);
+            } else if !target.deleted {
+                self.apply(&target.id, &target.dir, target.login, found, file)
+                    .await;
             }
-            Err(error) => self.log_not_saved(id, &error),
+            // Also what could not be saved earlier.
+            if self.with(&target.id, |entry| entry.unsaved) == Some(true) {
+                self.save(&target.id).await;
+            }
         }
     }
 
-    async fn apply(&self, id: &str, login: u64, found: Found) {
+    async fn apply(
+        &self,
+        id: &str,
+        dir: &InstanceDir,
+        login: u64,
+        found: Found,
+        file: Option<LoginFile>,
+    ) {
         enum Next {
             Nothing,
-            Forget,
+            RemoveLimits,
             AskAccount,
         }
         let (asking, cancel) = watch::channel(false);
@@ -1399,29 +1537,41 @@ impl Service {
                 changed = before != found;
                 match found {
                     Found::NoLogin => {
-                        let mut blank = entry.record.clone();
-                        blank.forget_login();
-                        if before != Found::Login && blank == entry.record {
+                        if before != Found::Login && !entry.record.knows_login() {
                             return Next::Nothing;
                         }
                         tracing::info!(instance_id = %id, "a Codex instance's login is gone");
                         entry.login_is_gone(found);
                         changed = true;
-                        Next::Forget
+                        Next::RemoveLimits
                     }
-                    Found::NotPrivate => {
+                    Found::Open | Found::Elsewhere => {
                         if before != found {
                             tracing::warn!(instance_id = %id, "a Codex instance's directory is not private and is not used");
                         }
                         Next::Nothing
                     }
-                    Found::Login if entry.record.account.is_none() && !entry.asked_account => {
-                        // Someone signed in inside a tab. Nobody knows who.
+                    Found::Login => {
+                        if entry.asking.is_some() || file.is_none() {
+                            return Next::Nothing;
+                        }
+                        if !entry.record.knows_login() {
+                            // Someone signed in inside a tab. Nobody knows who.
+                            entry.record.login_file = file;
+                            entry.unsaved = true;
+                            entry.which_sign_in();
+                        }
+                        // Another file is the same login after Codex refreshed
+                        // it, which it does every few days, or somebody
+                        // else's. Only Codex can tell.
+                        let asked = entry.record.account.is_some() || entry.asked_account;
+                        if entry.record.login_file == file && asked {
+                            return Next::Nothing;
+                        }
                         entry.asked_account = true;
                         entry.asking = Some(asking);
                         Next::AskAccount
                     }
-                    Found::Login => Next::Nothing,
                 }
             })
             .unwrap_or(Next::Nothing);
@@ -1430,44 +1580,124 @@ impl Service {
         }
         match next {
             Next::Nothing => {}
-            Next::Forget => {
-                self.forget_login_on_disk(id).await;
-                let dir = self.with(id, |entry| entry.dir.clone());
-                if let Some(dir) = dir {
-                    blocking(move || dir.remove_limits()).await;
-                }
+            Next::RemoveLimits => {
+                let dir = dir.clone();
+                blocking(move || dir.remove_limits()).await;
             }
             Next::AskAccount => {
-                tokio::spawn(self.clone().ask_account(id.to_string(), login, cancel));
+                let task = tokio::spawn(self.clone().ask_account(
+                    id.to_string(),
+                    dir.clone(),
+                    login,
+                    cancel,
+                ));
+                self.with(id, |entry| entry.codex_task = Some(task.abort_handle()));
             }
         }
     }
 
-    async fn ask_account(self, id: String, login: u64, mut cancel: watch::Receiver<bool>) {
-        if let Some(dir) = self.with(&id, |entry| entry.dir.clone()) {
+    /// Ask Codex whose login this is, and forget the person when it is, or may
+    /// be, another one than before.
+    async fn ask_account(
+        self,
+        id: String,
+        dir: InstanceDir,
+        login: u64,
+        mut cancel: watch::Receiver<bool>,
+    ) {
+        let file_now = || {
+            let dir = dir.clone();
+            blocking(move || look_closely(&dir).1)
+        };
+        // The answer is for a file that is the same before and after it: this
+        // Codex may refresh the login, and a tab may be signing in.
+        let first = file_now().await;
+        let (mut before, mut after) = (first, first);
+        let mut answer = Err(CodexError::NoAnswer);
+        for attempt in 0..ACCOUNT_ATTEMPTS {
+            if attempt > 0 {
+                before = after;
+            }
             let ask = async {
-                let mut server = self.start_codex(&dir).await?;
-                let account = server.account().await?;
-                Ok::<_, CodexError>((server, account))
+                if attempt > 0 {
+                    tokio::time::sleep(self.timings().check).await;
+                }
+                let asked = async {
+                    let mut server = self.start_codex(&dir).await?;
+                    let account = server.account().await?;
+                    Ok::<_, CodexError>((server, account))
+                };
+                match tokio::time::timeout(self.timings().answer, asked).await {
+                    Ok(Ok((server, account))) => {
+                        server.close(self.timings().close).await;
+                        Ok(account)
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(CodexError::NoAnswer),
+                }
             };
-            let asked = tokio::select! {
-                asked = tokio::time::timeout(self.timings().answer, ask) => {
-                    asked.unwrap_or(Err(CodexError::NoAnswer))
-                }
-                () = cancelled(&mut cancel) => Err(CodexError::Ended),
+            answer = tokio::select! {
+                answer = ask => answer,
+                () = cancelled(&mut cancel) => break,
             };
-            match asked {
-                Ok((server, account)) => {
-                    self.record_account(&id, login, account).await;
-                    server.close(self.timings().close).await;
-                }
-                Err(error) => {
-                    tracing::info!(instance_id = %id, kind = error.kind(), "Codex did not say whose login this is");
-                }
+            after = file_now().await;
+            match &answer {
+                Ok(_) if before == after => break,
+                Err(CodexError::TooOld) => break,
+                _ => {}
             }
         }
-        self.with(&id, |entry| entry.asking = None);
+        // Nothing is concluded from a Codex that was not allowed to answer.
+        let ended_by_us = *cancel.borrow() || self.0.processes.on_hold();
+        if let (Err(error), false) = (&answer, ended_by_us) {
+            tracing::info!(instance_id = %id, kind = error.kind(), "Codex did not say whose login this is");
+        }
+        let account = answer.ok().flatten();
+        let other = self
+            .with(&id, |entry| {
+                entry.asking = None;
+                if ended_by_us {
+                    entry.asked_account = false;
+                    return false;
+                }
+                let (Some(file), true) = (after, entry.login == login) else {
+                    return false;
+                };
+                let same = match entry
+                    .record
+                    .account
+                    .as_ref()
+                    .and_then(|known| known.email.as_ref())
+                {
+                    Some(known) => account
+                        .as_ref()
+                        .and_then(|account| account.email.as_ref())
+                        .is_some_and(|email| email.eq_ignore_ascii_case(known)),
+                    // There is nothing to compare with. The login is the one
+                    // that was found or made here, unless its file changed
+                    // before anybody could ask.
+                    None => entry.record.login_file == first,
+                };
+                if !same {
+                    entry.record.forget_login();
+                    entry.which_sign_in();
+                    entry.limits = None;
+                    entry.login += 1;
+                }
+                if account.is_some() {
+                    entry.record.account = account;
+                }
+                entry.record.login_file = Some(file);
+                entry.unsaved = true;
+                !same
+            })
+            .unwrap_or(false);
         self.changed();
+        if other {
+            tracing::info!(instance_id = %id, "another login than before is in a Codex instance; nobody knows who signed in");
+            blocking(move || dir.remove_limits()).await;
+        }
+        self.save(&id).await;
     }
 
     async fn fetch_limits(self, id: String) {
@@ -1521,29 +1751,41 @@ impl Service {
         AppServer::start(&self.0.processes, &program, &dir.paths()).await
     }
 
-    async fn change_on_disk(
-        &self,
-        id: &str,
-        change: impl FnOnce(&mut Record) + Send + 'static,
-    ) -> Result<(), ChangeError> {
+    /// Write an entry down as it is now, or take it off the list when its
+    /// instance is deleted and nothing of it runs any more. What fails is
+    /// tried again at the next check.
+    async fn save(&self, id: &str) {
+        let _in_order = self.0.saving.lock().await;
+        let now = self.with(id, |entry| {
+            let over = entry.deleted && !entry.sweeping;
+            (entry.record.clone(), over)
+        });
         // Test instances have no list.
-        let Ok(storage) = self.state().storage.clone() else {
-            return Ok(());
+        let (Some((record, over)), Ok(storage)) = (now, self.state().storage.clone()) else {
+            return;
         };
-        let id = id.to_string();
-        blocking(move || storage.change_record(&id, change)).await
-    }
-
-    async fn forget_login_on_disk(&self, id: &str) {
-        if let Err(error) = self.change_on_disk(id, Record::forget_login).await {
-            // The next daemon start finds no login file and forgets it then.
-            self.log_not_saved(id, &error);
+        let saved = {
+            let record = record.clone();
+            blocking(move || {
+                if over {
+                    storage.take_off(&record.id)
+                } else {
+                    storage.save(record)
+                }
+            })
+            .await
+        };
+        if over && saved.is_ok() {
+            self.state().entries.retain(|entry| entry.record.id != id);
+            return;
         }
-    }
-
-    fn log_not_saved(&self, id: &str, error: &ChangeError) {
-        if let ChangeError::Io(kind) = error {
-            tracing::warn!(instance_id = %id, %kind, "the list of Codex instances could not be saved");
+        let news = self.with(id, |entry| {
+            entry.unsaved = saved.is_err() || entry.record != record;
+            let failed_before = std::mem::replace(&mut entry.save_failed, saved.is_err());
+            saved.is_err() && !failed_before
+        });
+        if let (Some(true), Err(ChangeError::Io(kind))) = (news, &saved) {
+            tracing::warn!(instance_id = %id, %kind, "the list of Codex instances could not be saved; it is tried again");
         }
     }
 
@@ -1629,6 +1871,15 @@ impl SignInEnd {
 
 #[cfg(test)]
 impl Service {
+    /// As if a private Codex ran that ends for nothing.
+    pub(super) fn never_quiet_for_test(&self, id: &str) {
+        self.with(id, |entry| entry.asking = Some(watch::channel(false).0));
+    }
+
+    pub(super) fn is_quiet_for_test(&self, id: &str) -> bool {
+        self.with(id, |entry| entry.is_quiet()).unwrap()
+    }
+
     /// Put an instance here that is in no list, for `testing`.
     pub(super) fn insert_for_test(&self, record: Record, dir: InstanceDir) {
         let found = look(&dir);

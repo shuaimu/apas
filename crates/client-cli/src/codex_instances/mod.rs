@@ -10,6 +10,7 @@
 //! - `storage` keeps the list and the directories.
 //! - `app_server` talks to Codex. No other file knows its messages.
 //! - `service` holds the state and does what the server asks for.
+//! - `hosts` ends pane hosts that no project has taken over.
 //! - `link` is one connection's reports and answers.
 //! - `environment` keeps an instance tab's environment out of other processes.
 //!
@@ -18,6 +19,7 @@
 
 mod app_server;
 mod environment;
+mod hosts;
 mod link;
 mod service;
 mod storage;
@@ -45,6 +47,10 @@ pub const SIGNED_OUT_STATUS: &str =
 /// The status of a tab whose instance is not on this machine: deleted, or
 /// never here. The tab can only be closed.
 pub const MISSING_STATUS: &str = "This tab's Codex instance no longer exists on this machine. Close this tab and open a new one.";
+
+/// The status of a tab when nobody can say how its instance is, because the
+/// machine's list cannot be read. Nothing is lost, so it must not say so.
+pub const UNAVAILABLE_STATUS: &str = "This tab's Codex instance cannot be used now, because the list of instances on this machine cannot be read. Once it can be read again, reboot this tab's agent.";
 
 /// The directories a tab on an instance runs with, both canonical.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +105,8 @@ impl Drop for TabLease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstanceEvent {
     /// The instance's login is going away. End its terminals on this machine
-    /// and report them as exited with `status`, one of the two texts above.
+    /// and report them as exited with `status`, [`SIGNED_OUT_STATUS`] or
+    /// [`MISSING_STATUS`].
     ///
     /// It is sent again every few seconds while a tab is still counted in, so
     /// that a tab whose start was under way at the first one is ended too.
@@ -113,7 +120,8 @@ pub enum InstanceEvent {
 /// start of a tab's process, and for a process that is adopted, and keep the
 /// lease with the terminal's handle.
 ///
-/// The error is the tab's status, [`SIGNED_OUT_STATUS`] or [`MISSING_STATUS`].
+/// The error is the tab's status, [`SIGNED_OUT_STATUS`], [`MISSING_STATUS`] or
+/// [`UNAVAILABLE_STATUS`].
 /// The tab then does not start, and never falls back to the Default login.
 pub fn begin_launch(
     instance_id: &str,

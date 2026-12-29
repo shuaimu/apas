@@ -8,6 +8,7 @@
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,22 +17,28 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use uuid::Uuid;
 
 use super::service::{Service, Settings, Timings};
-use super::storage::{InstanceDir, Record, Storage, Unavailable};
+use super::storage::{Durable, InstanceDir, Record, Storage, Unavailable};
 use super::CodexInstancePaths;
 
-/// The service that tests see in place of this user's own: no storage, no
+/// The service that tests see in place of this user's own: an empty list, no
 /// Codex to run, and only the instances that tests put in it.
 pub(super) fn empty_service() -> Service {
-    let service = Service::new(Settings {
-        hostname: "test-host".into(),
-        storage: Box::new(|| Err(Unavailable::NoPrivateStorage)),
-        program: Arc::new(|| None),
-        usage_url: "http://127.0.0.1:9/".into(),
-        timings: Timings::default(),
-    });
+    let service = service_on(Ok(Storage::at("/no/such/directory".into())));
     // Otherwise each question would load the (empty) list again.
     service.in_charge_for_test();
     service
+}
+
+/// A machine that has only this.
+pub(super) fn service_on(storage: Result<Storage, Unavailable>) -> Service {
+    Service::new(Settings {
+        hostname: "test-host".into(),
+        storage: Box::new(move || storage.clone()),
+        program: Arc::new(|| None),
+        end_hosts: Arc::new(|_| 0),
+        usage_url: "http://127.0.0.1:9/".into(),
+        timings: Timings::default(),
+    })
 }
 
 /// A Codex instance of this machine in a temporary directory, with a random
@@ -118,9 +125,13 @@ pub(crate) const EMAIL: &str = "person@example.com";
 /// - `late` stores a login while it is being cancelled,
 /// - `foreign`, `old`, `older`, `silent`, `dies`: no code is given,
 /// - `silent` does not answer a log-out either,
+/// - `silent-logout`, `silent-account`: only that is not answered,
 /// - `stubborn` does not end when its input is closed,
-/// - `keeps-login` answers a log-out and leaves the file.
+/// - `keeps-login` answers a log-out and leaves the file,
+/// - `no-account` does not say whose login it is,
+/// - `refreshes` stores the login again whenever it is asked that.
 ///
+/// The login belongs to the person in the file `email`, or to [`EMAIL`].
 /// It always starts a second process that would outlive it.
 const CODEX: &str = r#"#!/bin/sh
 ctl='@CTL@'
@@ -174,13 +185,17 @@ while IFS= read -r line; do
             [ $mode = late ] && store
             answer '{"status":"canceled"}'
             completed false '"Login was not completed"' ;;
+        silent-account:account/read) ;;
+        no-account:account/read) refuse -32600 'the login could not be read' ;;
         *:account/read)
+            [ $mode = refreshes ] && store
             if [ -e "$CODEX_HOME/auth.json" ]; then
-                answer '{"account":{"type":"chatgpt","email":"person@example.com","planType":"pro"},"requiresOpenaiAuth":true}'
+                email=$(cat "$ctl/email" 2> /dev/null || echo person@example.com)
+                answer '{"account":{"type":"chatgpt","email":"'"$email"'","planType":"pro"},"requiresOpenaiAuth":true}'
             else
                 answer '{"account":null,"requiresOpenaiAuth":true}'
             fi ;;
-        silent:account/logout) ;;
+        silent:account/logout | silent-logout:account/logout) ;;
         keeps-login:account/logout) answer '{}' ;;
         *:account/logout) rm -f "$CODEX_HOME/auth.json"; answer '{}' ;;
     esac
@@ -196,6 +211,8 @@ pub(super) fn timings() -> Timings {
         code_lifetime: Duration::from_secs(900),
         close: Duration::from_secs(5),
         tabs: Duration::from_secs(60),
+        quiet: Duration::from_secs(60),
+        settle: Duration::from_millis(500),
         remind: Duration::from_millis(50),
         check: Duration::from_millis(50),
         retry: Duration::from_secs(900),
@@ -206,12 +223,15 @@ pub(super) fn timings() -> Timings {
 /// temporary directory.
 pub(crate) struct StandIn {
     directory: TempDir,
+    /// Pane hosts that no project has, for the next one who ends them.
+    pub hosts: Arc<AtomicUsize>,
 }
 
 impl StandIn {
     pub fn new(mode: &str) -> Self {
         let stand_in = Self {
             directory: tempfile::tempdir().unwrap(),
+            hosts: Arc::default(),
         };
         fs::DirBuilder::new()
             .mode(0o700)
@@ -259,17 +279,30 @@ impl StandIn {
     /// The service of this machine, in charge of it. Call it again for the
     /// daemon's next start.
     pub(super) fn service_with(&self, timings: Timings, usage_url: &str) -> Service {
-        let durable = self.durable();
-        let program = self.path("codex");
-        let service = Service::new(Settings {
-            hostname: "zoo-005".into(),
-            storage: Box::new(move || Storage::select(Some(durable.clone()), None, |_| Ok(true))),
-            program: Arc::new(move || program.exists().then(|| program.clone())),
-            usage_url: usage_url.into(),
-            timings,
-        });
+        let service = self.bystander_with(timings, usage_url);
         service.take_charge();
         service
+    }
+
+    /// What a project that runs without the daemon has.
+    pub fn bystander(&self) -> Service {
+        self.bystander_with(timings(), "http://127.0.0.1:9/")
+    }
+
+    fn bystander_with(&self, timings: Timings, usage_url: &str) -> Service {
+        let durable = self.durable();
+        let program = self.path("codex");
+        let hosts = self.hosts.clone();
+        Service::new(Settings {
+            hostname: "zoo-005".into(),
+            storage: Box::new(move || {
+                Storage::select(Durable::InOrder(durable.clone()), None, |_| Ok(true))
+            }),
+            program: Arc::new(move || program.exists().then(|| program.clone())),
+            end_hosts: Arc::new(move |_| hosts.swap(0, Ordering::SeqCst)),
+            usage_url: usage_url.into(),
+            timings,
+        })
     }
 
     pub fn service(&self) -> Service {
