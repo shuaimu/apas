@@ -188,6 +188,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             .is_daemon_connection(&machine_id, &connection_sender)
         {
             state.sessions.unregister_daemon(&machine_id);
+            crate::codex_instances::machine_changed(&state, machine_id).await;
         }
         return;
     }
@@ -209,6 +210,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 listed_projects,
             )
             .await;
+        });
+    }
+    // The machine is back, possibly under another account or an older APAS.
+    // Its own report follows; until then the last one is shown as online.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::codex_instances::machine_changed(&state, machine_id).await;
         });
     }
 
@@ -244,6 +253,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                         let parsed: Result<DaemonToServer, _> = serde_json::from_str(&text);
                         match parsed {
+                            // The one report that is kept under the account
+                            // of this connection, not of the machine's owner
+                            // at the moment it is stored.
+                            Ok(DaemonToServer::CodexInstances { report }) => {
+                                crate::codex_instances::reported(
+                                    &state, machine_id, user_id, *report,
+                                )
+                                .await;
+                            }
                             Ok(message) => {
                                 if matches!(&message, DaemonToServer::AutonomousJob { .. }) {
                                     if text.len() > shared::JOB_MAX_FRAME_BYTES {
@@ -291,6 +309,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         .is_daemon_connection(&machine_id, &connection_sender)
     {
         state.sessions.unregister_daemon(&machine_id);
+        crate::codex_instances::machine_changed(&state, machine_id).await;
     }
     tracing::info!("Daemon disconnected: {}", machine_id);
 }
@@ -337,13 +356,17 @@ fn validate_daemon_registration(
 /// only those a daemon reads the echo of. A daemon that advertised
 /// `project_instances_v1` and does not see it echoed runs each project on one
 /// machine, as a server predating instances requires, so this server, which
-/// runs instances, must echo it.
+/// runs instances, must echo it. One that does not see `codex_instances_v1`
+/// echoed reports no Codex instances and answers no change to them.
 fn negotiated_daemon_capabilities(advertised: &[String]) -> Vec<String> {
-    [shared::PROJECT_INSTANCES_CAPABILITY]
-        .into_iter()
-        .filter(|negotiable| advertised.iter().any(|capability| capability == negotiable))
-        .map(str::to_string)
-        .collect()
+    [
+        shared::PROJECT_INSTANCES_CAPABILITY,
+        shared::CODEX_INSTANCES_CAPABILITY,
+    ]
+    .into_iter()
+    .filter(|negotiable| advertised.iter().any(|capability| capability == negotiable))
+    .map(str::to_string)
+    .collect()
 }
 
 fn register_daemon_session(
@@ -363,6 +386,21 @@ fn register_daemon_session(
     }
 }
 
+/// Take the daemon's project inventory. Which projects a machine lists also
+/// decides who may see its Codex instances through a project, so they are
+/// told when that changed, and not on every heartbeat.
+async fn update_listed_projects(
+    state: &AppState,
+    machine_id: &Uuid,
+    projects: Vec<MachineProjectInfo>,
+) {
+    let before = state.sessions.projects_listed_by(machine_id);
+    state.sessions.update_daemon_projects(machine_id, projects);
+    if state.sessions.projects_listed_by(machine_id) != before {
+        crate::codex_instances::machine_changed(state, *machine_id).await;
+    }
+}
+
 async fn apply_registered_daemon_message(
     state: &AppState,
     machine_id: &Uuid,
@@ -375,7 +413,7 @@ async fn apply_registered_daemon_message(
             }
         }
         DaemonToServer::Heartbeat { projects } => {
-            state.sessions.update_daemon_projects(machine_id, projects);
+            update_listed_projects(state, machine_id, projects).await;
             // A project this machine lists for the first time is read once,
             // so its part is reported. A heartbeat starts and stops nothing.
             crate::open_state::load_missing_bases(state, machine_id).await;
@@ -387,7 +425,7 @@ async fn apply_registered_daemon_message(
             state
                 .sessions
                 .update_daemon_machine_info(machine_id, machine);
-            state.sessions.update_daemon_projects(machine_id, projects);
+            update_listed_projects(state, machine_id, projects).await;
         }
         DaemonToServer::MachineInfoUpdate { machine } => {
             state
@@ -588,9 +626,24 @@ async fn apply_registered_daemon_message(
                 error,
             );
         }
-        // Ignored until the server supports codex_instances_v1. It does not
-        // echo the capability, so no daemon sends either.
-        DaemonToServer::CodexInstances { .. } | DaemonToServer::CodexInstanceReceipt { .. } => {}
+        // Taken by the connection's loop, which knows the daemon's account.
+        DaemonToServer::CodexInstances { .. } => {}
+        DaemonToServer::CodexInstanceReceipt {
+            request_id,
+            accepted,
+            reason,
+            instance_id,
+        } => {
+            crate::codex_instances::answered(
+                state,
+                *machine_id,
+                &request_id,
+                accepted,
+                reason,
+                instance_id,
+            )
+            .await;
+        }
         DaemonToServer::ProjectRuntimeStarted {
             request_id,
             project_id,

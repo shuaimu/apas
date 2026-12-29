@@ -582,11 +582,13 @@ async fn relay_primary_inventory_after_handover(state: &AppState, detach: &Insta
 /// the server cannot control autopilot, and they hold. This server relays
 /// autopilot state and controls, so it must echo it. A CLI that does not see
 /// `project_autopilot_prompts_v1` echoed reports no saved prompts, which an
-/// older server could not parse.
+/// older server could not parse. `codex_instances_v1` tells it that this
+/// server knows the Codex instance of a tab.
 fn negotiated_cli_capabilities(advertised: &[String]) -> Vec<String> {
     [
         shared::OMP_TAB_AUTOPILOT_CAPABILITY,
         shared::PROJECT_AUTOPILOT_PROMPTS_CAPABILITY,
+        shared::CODEX_INSTANCES_CAPABILITY,
     ]
         .into_iter()
         .filter(|negotiable| advertised.iter().any(|capability| capability == negotiable))

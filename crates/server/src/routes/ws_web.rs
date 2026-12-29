@@ -2801,10 +2801,10 @@ async fn replay_pane_autopilot_after_attach(
     }
 }
 
-/// Whether `message` may go out on `connection_id`: the autopilot frames only
-/// to a connection that negotiated them. Every sender already checks this;
-/// the connection's outbound task checks again, because one such frame on an
-/// older native build's socket closes it.
+/// Whether `message` may go out on `connection_id`: the autopilot and Codex
+/// instance frames only to a connection that negotiated them. Every sender
+/// already checks this; the connection's outbound task checks again, because
+/// one such frame on an older native build's socket closes it.
 fn autopilot_outbound_allowed(
     state: &AppState,
     connection_id: &Uuid,
@@ -2817,6 +2817,13 @@ fn autopilot_outbound_allowed(
         ServerToWeb::ProjectAutopilotPrompts { .. }
         | ServerToWeb::AutopilotPromptsReceipt { .. } => {
             shared::PROJECT_AUTOPILOT_PROMPTS_CAPABILITY
+        }
+        // This one takes a machine's list away. It holds nothing, and it is
+        // queued only for a connection that was shown the list. A suspended
+        // account's connection can be unregistered before it goes out.
+        ServerToWeb::CodexInstances { view, .. } if !view.accessible => return true,
+        ServerToWeb::CodexInstances { .. } | ServerToWeb::CodexInstanceReceipt { .. } => {
+            shared::CODEX_INSTANCES_CAPABILITY
         }
         _ => return true,
     };
@@ -3254,6 +3261,22 @@ async fn authorize_existing_pane_launch(
     true
 }
 
+/// Why the agent of a tab on a named Codex instance cannot be rebooted: its
+/// login is gone or signed out, so the agent that runs now would be ended and
+/// no other could start. The tab never falls back to the machine's own login.
+fn codex_tab_reboot_refusal(state: &AppState, session_id: &Uuid, pane_id: u32) -> Option<String> {
+    let pane = state
+        .sessions
+        .get_session_panes(session_id)
+        .into_iter()
+        .find(|pane| pane.pane_id == pane_id)?;
+    let machine_id = pane.machine_id.or_else(|| {
+        target_instance(state, session_id, InstanceTarget::Pane(pane_id))
+            .and_then(|instance| instance.machine_id)
+    });
+    crate::codex_instances::tab_reboot_refusal(state, machine_id, &pane)
+}
+
 /// A brand-new pane as the web asked for it.
 #[derive(Debug, Clone)]
 struct NewPaneSpec {
@@ -3269,6 +3292,8 @@ struct NewPaneSpec {
     backstory: Option<String>,
     plan_review_mode: shared::PlanReviewMode,
     managed: bool,
+    /// The named Codex instance to run on; `None` is the machine's own login.
+    codex_instance: Option<String>,
 }
 
 impl NewPaneSpec {
@@ -3301,7 +3326,7 @@ impl NewPaneSpec {
             managed: self.managed,
             machine_id,
             hostname,
-            codex_instance: None,
+            codex_instance: self.codex_instance.clone(),
         }
     }
 }
@@ -3546,7 +3571,8 @@ async fn handle_add_pane(
 
 /// Why `request`'s pane cannot be created on `instance`, which `target`
 /// names for the CLI capability checks: the requester's access to that
-/// instance, and the pane's launch policy.
+/// instance, the pane's launch policy, and the named Codex instance it asks
+/// for.
 async fn new_pane_refusal(
     state: &AppState,
     request: &NewPaneRequest,
@@ -3574,7 +3600,23 @@ async fn new_pane_refusal(
         request.web_policy_capable,
         Some(target),
     )
-    .await
+    .await?;
+    if let Some(codex_instance) = &spec.codex_instance {
+        crate::codex_instances::new_tab_refusal(
+            state,
+            instance.and_then(|instance| instance.machine_id),
+            instance_supports_capability(
+                state,
+                &session_id,
+                target,
+                shared::CODEX_INSTANCES_CAPABILITY,
+            ),
+            spec.provider,
+            spec.kind,
+            codex_instance,
+        )?;
+    }
+    Ok(())
 }
 
 /// Check a new pane against `instance`, which `target` names for the CLI
@@ -4064,6 +4106,22 @@ async fn start_target(
         None,
     )
     .await?;
+    // Before the machine is started, and the project opened, for a tab that
+    // could not run. The daemon runs the instance's CLI in its own process,
+    // so what it advertised holds for that CLI. All of it is checked again
+    // once the instance is attached.
+    if let Some(codex_instance) = &spec.codex_instance {
+        crate::codex_instances::new_tab_refusal(
+            state,
+            Some(machine_id),
+            state
+                .sessions
+                .daemon_supports_capability(&machine_id, shared::CODEX_INSTANCES_CAPABILITY),
+            spec.provider,
+            spec.kind,
+            codex_instance,
+        )?;
+    }
     if !state
         .sessions
         .daemon_supports_capability(&machine_id, shared::PROJECT_POLICY_CAPABILITY)
@@ -4209,6 +4267,7 @@ mod retired_launch_authorization_tests {
                 backstory: None,
                 plan_review_mode: shared::PlanReviewMode::default(),
                 managed: false,
+                codex_instance: None,
             },
         };
         let failure = launch_new_pane(&state, &request, None, InstanceTarget::Primary)
@@ -6534,6 +6593,11 @@ async fn handle_update_pane_model(
     let new_model = trimmed.clone();
     edit_roster_pane(state, sid, pane_id, |pane| {
         if let Some(p) = provider {
+            // Another provider has no use for a Codex instance, and switching
+            // back gives the machine's own login. The CLI does the same.
+            if p != pane.provider {
+                pane.codex_instance = None;
+            }
             pane.provider = p;
         }
         pane.model = new_model;
@@ -7861,6 +7925,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                     | shared::TAB_AUTOPILOT_CAPABILITY
                                                     | shared::PROJECT_AUTOPILOT_PROMPTS_CAPABILITY
                                                     | shared::PROJECT_OPEN_STATE_CAPABILITY
+                                                    | shared::CODEX_INSTANCES_CAPABILITY
                                                     | "mobile_bootstrap_v1"
                                                     | "mobile_coding_mutations_v1"
                                                     | "mobile_terminal_v1"
@@ -7960,6 +8025,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                             ServerToWeb::Machines { machines },
                                         )
                                         .await;
+                                    crate::codex_instances::viewer_signed_in(
+                                        &state,
+                                        connection_id,
+                                        uid,
+                                    )
+                                    .await;
                                 }
                                 Err(_) => {
                                     state
@@ -8776,6 +8847,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     {
                         continue;
                     }
+                    if let Some(refusal) = codex_tab_reboot_refusal(&state, &sid, pane_id) {
+                        send_policy_error(&state, &connection_id, refusal).await;
+                        continue;
+                    }
                     tracing::info!("Rebooting pane {} for session {}", pane_id, sid);
                     let preserve_roster_slot = state.sessions.begin_pane_reboot(&sid, pane_id);
                     let sent = state
@@ -8802,9 +8877,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     kind,
                     machine_id,
                     request_id,
-                    // Ignored until the server supports codex_instances_v1.
-                    // It does not echo the capability, so no client sends one.
-                    codex_instance: _,
+                    codex_instance,
                 }) => {
                     let spec = NewPaneSpec {
                         provider,
@@ -8819,6 +8892,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         backstory,
                         plan_review_mode,
                         managed,
+                        codex_instance,
                     };
                     handle_add_pane(
                         &state,
@@ -9389,8 +9463,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     )
                     .await;
                 }
-                // Ignored until the server supports codex_instances_v1.
-                Ok(WebToServer::ChangeCodexInstance { .. }) => {}
+                Ok(command @ WebToServer::ChangeCodexInstance { .. }) => {
+                    crate::codex_instances::change_requested(
+                        &state,
+                        connection_id,
+                        command,
+                        crate::codex_instances::RECEIPT_WAIT,
+                    )
+                    .await;
+                }
                 Ok(command @ WebToServer::UpdateAutopilotPrompts { .. }) => {
                     handle_autopilot_prompts_update(
                         &state,
@@ -9743,6 +9824,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         replay_open_state_after_attach(
                             &state,
                             &connection_id,
+                            &attached_project_id,
+                        )
+                        .await;
+                        crate::codex_instances::viewer_attached(
+                            &state,
+                            connection_id,
+                            uid,
+                            sid,
                             &attached_project_id,
                         )
                         .await;
@@ -13539,6 +13628,7 @@ mod project_instance_tests {
             backstory: None,
             plan_review_mode: shared::PlanReviewMode::default(),
             managed: false,
+            codex_instance: None,
         }
     }
 

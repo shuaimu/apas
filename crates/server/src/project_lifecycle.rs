@@ -44,6 +44,7 @@ pub async fn cleanup_project(state: &AppState, project_id: &str) -> Result<()> {
         .await;
     state.storage.delete_session_dirs(&session_ids).await?;
     state.db.delete_project_records(project_id).await?;
+    crate::codex_instances::access_changed(state, &affected_user_ids).await;
 
     for user_id in &affected_user_ids {
         state.sessions.notify_project_access_changed(

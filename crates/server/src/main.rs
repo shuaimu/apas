@@ -1,6 +1,7 @@
 use anyhow::Result;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod codex_instances;
 mod config;
 mod db;
 mod error;
