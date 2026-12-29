@@ -1287,6 +1287,29 @@ async fn a_stopping_daemon_ends_the_sign_in_and_starts_nothing() {
 
 /// What runs just before an `exec`, which runs no destructor.
 #[tokio::test]
+async fn a_daemon_that_stops_ends_a_codex_that_does_not_answer() {
+    let patient = Timings {
+        answer: Duration::from_secs(3600),
+        close: Duration::from_millis(200),
+        ..timings()
+    };
+    let lab = Lab::with("ok", patient, "http://127.0.0.1:9/");
+    let id = lab.add_signed_in().await;
+    lab.codex.set_mode("silent");
+    lab.sign_out(&id).await.unwrap();
+    eventually("the log-out", || {
+        let calls = lab.codex.calls();
+        calls.contains(&"account/logout".into()).then_some(())
+    })
+    .await;
+    assert!(lab.service.has_processes());
+    // A log-out is not cancelled like a sign-in, but the daemon has to go.
+    lab.service.stop().await;
+    assert!(!lab.service.has_processes());
+    lab.finish().await;
+}
+
+#[tokio::test]
 async fn a_replaced_daemon_leaves_no_codex_to_nobody() {
     let lab = Lab::new("stubborn");
     let id = lab.add().await;

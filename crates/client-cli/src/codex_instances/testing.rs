@@ -126,6 +126,7 @@ pub(crate) const EMAIL: &str = "person@example.com";
 /// - `refuses`, `not-stored`: that sign-in ends without a login,
 /// - `late` stores a login while it is being cancelled,
 /// - `foreign`, `old`, `older`, `silent`, `dies`: no code is given,
+/// - `silent` does not answer a log-out either,
 /// - `stubborn` does not end when its input is closed,
 /// - `keeps-login` answers a log-out and leaves the file.
 ///
@@ -188,6 +189,7 @@ while IFS= read -r line; do
             else
                 answer '{"account":null,"requiresOpenaiAuth":true}'
             fi ;;
+        silent:account/logout) ;;
         keeps-login:account/logout) answer '{}' ;;
         *:account/logout) rm -f "$CODEX_HOME/auth.json"; answer '{}' ;;
     esac
