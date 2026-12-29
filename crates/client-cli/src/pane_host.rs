@@ -7,6 +7,7 @@
 use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use shared::{Provider, TerminalLifecycle};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -21,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+use crate::terminal_pane::provider_group::{self, ProviderGroup};
 
 pub const HOST_PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -53,11 +56,70 @@ pub struct RuntimeDescriptor {
     pub socket_path: PathBuf,
     pub credential_path: PathBuf,
     pub created_at_unix_ms: u64,
-    /// The Codex instance whose login this host's process runs on, so that a
-    /// tab adopts only a process on its own login. Absent on the Default login
-    /// and for every other provider, as in a descriptor from before instances.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The Codex instance whose login this host's process runs on. `None` on
+    /// the Default login and for every other provider. Read from the session
+    /// name, see [`host_session_name`].
+    #[serde(skip)]
     pub codex_instance: Option<String>,
+}
+
+/// The login of a Codex instance that a process was started on.
+#[derive(Clone, Copy)]
+pub struct CodexLogin<'a> {
+    pub instance: &'a str,
+    /// `TabLease::sign_in`: another text after every sign-in.
+    pub sign_in: &'a str,
+}
+
+/// The name of a host's tmux session. It also says which Codex login the
+/// host's process runs on, so that a tab adopts only a process on its own.
+///
+/// It is in the name because a host rewrites `runtime.json` each time it is
+/// adopted, and one that runs an older APAS would drop a field it does not
+/// know. The name comes back unchanged from all of them. A host on the Default
+/// login, or with another provider, has the name it always had.
+///
+/// The name is shown and logged, so it holds only a digest of the sign-in.
+pub(crate) fn host_session_name(
+    pane_id: u32,
+    runtime_id: Uuid,
+    login: Option<CodexLogin<'_>>,
+) -> String {
+    let login = login.map(login_suffix).unwrap_or_default();
+    format!("{}{login}", host_session_base(pane_id, runtime_id))
+}
+
+fn host_session_base(pane_id: u32, runtime_id: Uuid) -> String {
+    format!("ph_{pane_id}_{}", &runtime_id.simple().to_string()[..8])
+}
+
+const LOGIN_SUFFIX: &str = "_codex_";
+
+fn login_suffix(login: CodexLogin<'_>) -> String {
+    let sign_in: String = Sha256::digest(login.sign_in.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{LOGIN_SUFFIX}{}_{sign_in}", sanitize(login.instance))
+}
+
+impl RuntimeDescriptor {
+    /// What the session name says about the login. Empty for the Default one.
+    fn login_suffix(&self) -> &str {
+        self.session_name
+            .strip_prefix(&host_session_base(self.pane_id, self.runtime_id))
+            .unwrap_or_default()
+    }
+
+    fn runs_on(&self, login: Option<CodexLogin<'_>>) -> bool {
+        self.login_suffix() == login.map(login_suffix).unwrap_or_default()
+    }
+
+    fn named_codex_instance(&self) -> Option<String> {
+        let login = self.login_suffix().strip_prefix(LOGIN_SUFFIX)?;
+        let (instance, _sign_in) = login.rsplit_once('_')?;
+        Some(instance.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +171,11 @@ pub enum ControllerToHost {
         reboot: bool,
     },
     Shutdown,
+    /// The same for a provider that has exited: end what it left behind. A
+    /// host from an older APAS signals the process group's number on
+    /// `Shutdown` without asking whose it is by now. It cannot read this one
+    /// and lets go of the controller, and its session is killed either way.
+    EndExited,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,7 +579,8 @@ pub fn write_descriptor(path: &Path, descriptor: &RuntimeDescriptor) -> Result<(
 
 pub fn read_descriptor(path: &Path) -> Result<RuntimeDescriptor> {
     verify_private_file(path)?;
-    let descriptor: RuntimeDescriptor = serde_json::from_slice(&fs::read(path)?)?;
+    let mut descriptor: RuntimeDescriptor = serde_json::from_slice(&fs::read(path)?)?;
+    descriptor.codex_instance = descriptor.named_codex_instance();
     if descriptor.protocol_version != HOST_PROTOCOL_VERSION {
         bail!(
             "incompatible pane-host protocol {}",
@@ -649,7 +717,7 @@ pub fn persistent_hosting_available() -> bool {
 pub fn launch_host(
     project_id: Uuid,
     pane_id: u32,
-    codex_instance: Option<&str>,
+    login: Option<CodexLogin<'_>>,
 ) -> Result<(RuntimeDescriptor, String, RuntimePaths)> {
     if !persistent_hosting_available() {
         bail!("persistent pane hosting prerequisites are unavailable");
@@ -662,7 +730,7 @@ pub fn launch_host(
     let paths = runtime_paths(project_id, pane_id, runtime_id)?;
     let credential = random_credential()?;
     write_private(&paths.credential, credential.as_bytes())?;
-    let session_name = format!("ph_{pane_id}_{}", &runtime_id.simple().to_string()[..8]);
+    let session_name = host_session_name(pane_id, runtime_id, login);
     let descriptor = RuntimeDescriptor {
         protocol_version: HOST_PROTOCOL_VERSION,
         project_id,
@@ -676,7 +744,7 @@ pub fn launch_host(
         socket_path: paths.socket.clone(),
         credential_path: paths.credential.clone(),
         created_at_unix_ms: now_unix_ms(),
-        codex_instance: codex_instance.map(ToString::to_string),
+        codex_instance: login.map(|login| login.instance.to_string()),
     };
     write_descriptor(&paths.descriptor, &descriptor)?;
 
@@ -789,16 +857,14 @@ pub fn descriptor_for_pane(
 }
 
 /// End this pane's hosts whose process runs on another Codex login than
-/// `codex_instance` (`None` is the Default login). An error means one may
-/// still run.
+/// `login` (`None` is the Default login), which includes an earlier sign-in to
+/// the same instance. An error means one may still run.
 pub fn end_hosts_on_another_login(
     project_id: Uuid,
     pane_id: u32,
-    codex_instance: Option<&str>,
+    login: Option<CodexLogin<'_>>,
 ) -> Result<usize> {
-    end_hosts_where(project_id, pane_id, |host| {
-        host.codex_instance.as_deref() != codex_instance
-    })
+    end_hosts_where(project_id, pane_id, |host| !host.runs_on(login))
 }
 
 /// End every host of a pane that may not run.
@@ -920,6 +986,9 @@ struct HostedProcess {
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     provider_pid: Option<u32>,
     process_group_id: Option<i32>,
+    /// What an exited provider left in its group. `None` until it is reaped:
+    /// so long the number is its own. Held while reaping and while signalling.
+    left_behind: Mutex<Option<ProviderGroup>>,
     lifecycle: Mutex<(TerminalLifecycle, Option<String>)>,
     ring: Mutex<Ring>,
     next_seq: AtomicU64,
@@ -995,6 +1064,7 @@ impl HostedProcess {
             child: Mutex::new(child),
             provider_pid,
             process_group_id: provider_pid.map(|pid| pid as i32),
+            left_behind: Mutex::new(None),
             lifecycle: Mutex::new((TerminalLifecycle::Running, None)),
             ring: Mutex::new(Ring::new()),
             next_seq: AtomicU64::new(0),
@@ -1026,10 +1096,7 @@ impl HostedProcess {
             }
             if !process.shutting_down.load(Ordering::Relaxed) {
                 let status = process
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut child| child.wait().ok())
+                    .reap()
                     .map(|status| format!("exited with status {status:?}"));
                 tracing::info!(
                     pid = ?process.provider_pid,
@@ -1043,26 +1110,58 @@ impl HostedProcess {
         });
     }
 
+    /// Wait for the provider to exit, and reap it.
+    ///
+    /// Afterwards its number may be given to another group, and this host can
+    /// live on for days. So what the provider leaves in its group is noted
+    /// first, while the number is still its own.
+    fn reap(&self) -> Option<portable_pty::ExitStatus> {
+        let exited = self
+            .process_group_id
+            .is_some_and(provider_group::wait_without_reaping);
+        let mut left_behind = self.left_behind.lock().ok()?;
+        if exited {
+            *left_behind = self.process_group_id.map(ProviderGroup::of_unreaped_child);
+            return self.child.lock().ok()?.wait().ok();
+        }
+        // Reaped already, by a shutdown that has signalled the group.
+        *left_behind = self.process_group_id.map(ProviderGroup::unproven);
+        drop(left_behind);
+        self.child.lock().ok()?.wait().ok()
+    }
+
+    /// Signal the provider's group, unless the number may be another's by now.
+    fn signal_group(&self, signal: libc::c_int) {
+        let (Some(group), Ok(mut left_behind)) = (self.process_group_id, self.left_behind.lock())
+        else {
+            return;
+        };
+        match left_behind.as_mut() {
+            Some(left_behind) => {
+                left_behind.signal(signal);
+            }
+            None => {
+                // SAFETY: kill takes no pointers. The provider was not reaped,
+                // so the number is its own, and `spawn` made it a leader.
+                unsafe { libc::kill(-group, signal) };
+            }
+        }
+    }
+
     fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
         tracing::info!(pid = ?self.provider_pid, "hosted provider shutdown");
-        if let Some(group) = self.process_group_id {
-            unsafe { libc::kill(-group, libc::SIGTERM) };
-            thread::sleep(Duration::from_millis(500));
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-        }
+        self.signal_group(libc::SIGTERM);
+        thread::sleep(Duration::from_millis(500));
+        self.signal_group(libc::SIGKILL);
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+            provider_group::end_child(child.as_mut());
         }
     }
 }
 
-/// The uid of the process at the other end of `stream`. `None` when the
-/// platform cannot say, which the caller refuses: skipping the check on a
-/// platform without `SO_PEERCRED` used to drop it without a word.
 /// The listener is non-blocking so the loop can check its lease and the
 /// tombstone. On macOS and the BSDs an accepted socket inherits that mode
 /// (Linux's does not), and the controller's reads and writes then fail with
@@ -1074,6 +1173,9 @@ fn make_blocking(stream: &UnixStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)
 }
 
+/// The uid of the process at the other end of `stream`. `None` when the
+/// platform cannot say, which the caller refuses: skipping the check on a
+/// platform without `SO_PEERCRED` used to drop it without a word.
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     unsafe {
@@ -1084,21 +1186,45 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         }
     }
     #[cfg(target_os = "linux")]
-    unsafe {
-        let mut cred: libc::ucred = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        if libc::getsockopt(
-            std::os::fd::AsRawFd::as_raw_fd(stream),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut _ as *mut libc::c_void,
-            &mut len,
-        ) == 0
-        {
-            return Some(cred.uid);
-        }
-    }
+    return peer_option::<libc::ucred>(stream, libc::SOL_SOCKET, libc::SO_PEERCRED)
+        .map(|cred| cred.uid);
+    #[cfg(not(target_os = "linux"))]
     None
+}
+
+/// The pid of the process at the other end of `stream`: for a controller, the
+/// pane host, which is the parent of its provider. `None` when the platform
+/// cannot say.
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    let pid = peer_option::<libc::ucred>(stream, libc::SOL_SOCKET, libc::SO_PEERCRED)?.pid;
+    #[cfg(target_os = "macos")]
+    let pid = peer_option::<libc::pid_t>(stream, libc::SOL_LOCAL, libc::LOCAL_PEERPID)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let pid = {
+        let _ = stream;
+        0
+    };
+    (pid > 0).then_some(pid)
+}
+
+/// A socket option about the peer. `T` has to be the plain C type of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn peer_option<T: Copy>(stream: &UnixStream, level: libc::c_int, option: libc::c_int) -> Option<T> {
+    let mut len = std::mem::size_of::<T>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes, the size of `value`, and
+    // every bit pattern of the two C types used here is valid.
+    unsafe {
+        let mut value: T = std::mem::zeroed();
+        (libc::getsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(stream),
+            level,
+            option,
+            std::ptr::addr_of_mut!(value).cast(),
+            &mut len,
+        ) == 0)
+            .then_some(value)
+    }
 }
 
 fn validate_identity(
@@ -1330,7 +1456,7 @@ fn serve_controller(
                     reboot_for_reader.store(requested, Ordering::Relaxed);
                     break;
                 }
-                Ok(ControllerToHost::Shutdown) => {
+                Ok(ControllerToHost::Shutdown | ControllerToHost::EndExited) => {
                     process_for_reader.shutdown();
                     shutdown_for_reader.store(true, Ordering::SeqCst);
                     break;
@@ -2104,8 +2230,9 @@ mod tests {
     }
 
     /// Adopting a host keeps the login its process started with, so a pane may
-    /// adopt only a host on its own. A host on the Default login, and one from
-    /// before instances, are the same file and are adopted as before.
+    /// adopt only a host on its own: the same instance, and the same sign-in to
+    /// it. A host on the Default login, and one from before instances, are the
+    /// same file and are adopted as before.
     #[test]
     fn a_pane_adopts_only_a_host_on_its_own_codex_login() {
         let _env = crate::project::test_support::env_lock();
@@ -2116,7 +2243,7 @@ mod tests {
         let project = Uuid::new_v4();
         // The session names belong to no tmux server, so nothing real is
         // signalled.
-        let host = |pane_id: u32, codex_instance: Option<&str>| {
+        let host = |pane_id: u32, login: Option<CodexLogin<'_>>| {
             let runtime_id = Uuid::new_v4();
             let paths = runtime_paths(project, pane_id, runtime_id).unwrap();
             let descriptor = RuntimeDescriptor {
@@ -2129,50 +2256,184 @@ mod tests {
                 controller_generation: 1,
                 owner_uid: unsafe { libc::getuid() },
                 created_at_unix_ms: 0,
-                codex_instance: codex_instance.map(ToString::to_string),
-                session_name: format!("ph_{pane_id}_login_test"),
+                codex_instance: None,
+                session_name: host_session_name(pane_id, runtime_id, login),
                 socket_path: paths.socket.clone(),
                 credential_path: paths.credential.clone(),
             };
             write_descriptor(&paths.descriptor, &descriptor).unwrap();
             paths
         };
-        let login_of = |pane_id| {
+        let instance_of = |pane_id| {
             descriptor_for_pane(project, pane_id)
                 .unwrap()
                 .map(|(_, host)| host.codex_instance)
         };
+        let ended = |pane_id, wanted| end_hosts_on_another_login(project, pane_id, wanted).unwrap();
+        let on = |instance, sign_in| Some(CodexLogin { instance, sign_in });
         let (one, two) = ("0123456789ab", "ba9876543210");
+        let sign_in = "a text that is not to be shown";
 
-        // The Default login: nothing in the file, and nothing ended.
+        // The Default login: the name and the file it always had.
         let on_default = host(1, None);
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(&on_default.descriptor).unwrap()).unwrap();
         assert!(written.get("codex_instance").is_none());
-        assert_eq!(end_hosts_on_another_login(project, 1, None).unwrap(), 0);
-        assert_eq!(login_of(1), Some(None));
+        let name = written["session_name"].as_str().unwrap();
+        assert_eq!(name.len(), "ph_1_".len() + 8);
+        assert_eq!(ended(1, None), 0);
+        assert_eq!(instance_of(1), Some(None));
 
-        host(2, Some(one));
-        assert_eq!(
-            end_hosts_on_another_login(project, 2, Some(one)).unwrap(),
-            0
-        );
-        assert_eq!(login_of(2), Some(Some(one.to_string())));
+        let on_one = host(2, on(one, sign_in));
+        // A host rewrites the file when it is adopted. From an older APAS it
+        // knows these fields and no others.
+        let known = [
+            "protocol_version",
+            "project_id",
+            "pane_id",
+            "runtime_id",
+            "instance_id",
+            "owner_uid",
+            "controller_generation",
+            "controller_id",
+            "session_name",
+            "socket_path",
+            "credential_path",
+            "created_at_unix_ms",
+        ];
+        let mut rewritten: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&fs::read(&on_one.descriptor).unwrap()).unwrap();
+        rewritten.retain(|field, _| known.contains(&field.as_str()));
+        let rewritten = serde_json::to_string(&rewritten).unwrap();
+        assert!(!rewritten.contains(sign_in));
+        write_private(&on_one.descriptor, rewritten.as_bytes()).unwrap();
+        assert_eq!(ended(2, on(one, sign_in)), 0, "a healthy tab was ended");
+        assert_eq!(instance_of(2), Some(Some(one.to_string())));
 
         // Every other combination, and only that pane's host.
-        for (running, wanted) in [(None, Some(one)), (Some(one), None), (Some(one), Some(two))] {
+        for (running, wanted) in [
+            (None, on(one, "A")),
+            (on(one, "A"), None),
+            (on(one, "A"), on(two, "A")),
+            // A signed out and B signed in before the project started.
+            (on(one, "A"), on(one, "B")),
+        ] {
             host(3, running);
-            assert_eq!(end_hosts_on_another_login(project, 3, wanted).unwrap(), 1);
-            assert_eq!(login_of(3), None, "{running:?} for {wanted:?}");
+            assert_eq!(ended(3, wanted), 1);
+            assert_eq!(instance_of(3), None);
         }
-        host(3, Some(one));
+        host(3, on(one, "A"));
         assert_eq!(end_pane_hosts(project, 3).unwrap(), 1);
-        assert_eq!(login_of(3), None);
-        assert!(login_of(1).is_some() && login_of(2).is_some());
+        assert_eq!(instance_of(3), None);
+        assert!(instance_of(1).is_some() && instance_of(2).is_some());
 
         match prev {
             Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
             None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+
+    /// A provider in this process's own pane host, as `script`.
+    #[cfg(target_os = "linux")]
+    fn hosted(dir: &Path, script: &str) -> Arc<HostedProcess> {
+        let provider = dir.join("provider");
+        fs::write(&provider, format!("#!/bin/bash\n{script}\n")).unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+        HostedProcess::spawn(
+            Provider::Codex,
+            &provider.display().to_string(),
+            &dir.display().to_string(),
+            &[],
+            Uuid::new_v4(),
+            false,
+            None,
+            Uuid::new_v4(),
+            7,
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() > limit {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_exited(process: &HostedProcess) -> bool {
+        within(Duration::from_secs(20), || {
+            process.lifecycle.lock().unwrap().0 == TerminalLifecycle::Exited
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_running(process: &HostedProcess) -> bool {
+        provider_group::Process::of(process.process_group_id.unwrap())
+            .is_some_and(|provider| provider.running())
+    }
+
+    /// A host can live on for days after its provider. By then the number of
+    /// the provider's group can be another tab's agent's.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_host_never_signals_a_later_group_with_its_providers_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = hosted(dir.path(), "exit 0");
+        assert!(has_exited(&process));
+        // The reader still holds it for a moment.
+        assert!(within(Duration::from_secs(20), || {
+            Arc::strong_count(&process) == 1
+        }));
+        let agent = provider_group::tests::Bystander::started_here("sleep 60");
+        let ours = Arc::get_mut(&mut process).unwrap();
+        ours.process_group_id = Some(agent.pid());
+        let left_behind = ours.left_behind.get_mut().unwrap();
+        *left_behind = left_behind
+            .take()
+            .map(|group| group.renumbered(agent.pid()));
+
+        process.shutdown();
+
+        assert!(!within(Duration::from_millis(300), || !agent.runs()));
+    }
+
+    /// What it is for stays: a shutdown ends the provider with everything in
+    /// its group, and also what a provider left there when it exited.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_host_ends_its_providers_group_also_after_the_provider_exited() {
+        for (exits_first, then) in [
+            (true, "exit 0"),
+            (false, "trap '' HUP TERM; sleep 60; wait"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let process = hosted(
+                dir.path(),
+                // It holds no terminal, so the host sees the provider exit.
+                &format!(
+                    "(trap '' HUP TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & \
+                     echo $! > member; {then}"
+                ),
+            );
+            let member = || -> Option<i32> {
+                let pid = fs::read_to_string(dir.path().join("member")).ok()?;
+                pid.trim().parse().ok()
+            };
+            assert!(within(Duration::from_secs(20), || member().is_some()));
+            let member = provider_group::Process::of(member().unwrap()).unwrap();
+            assert!(!exits_first || has_exited(&process));
+            assert!(member.running());
+
+            process.shutdown();
+
+            assert!(within(Duration::from_secs(5), || !member.running()));
+            assert!(!process_running(&process));
         }
     }
 

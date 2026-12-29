@@ -115,7 +115,7 @@ impl Drop for StandIn {
 
 pub(super) fn begin_launch(
     instance_id: &str,
-) -> Option<Result<(CodexInstancePaths, CodexLease), String>> {
+) -> Option<Result<(CodexInstancePaths, CodexInstanceTab), String>> {
     let entry = {
         let mut instances = INSTANCES.lock().unwrap();
         let entry = instances.get_mut(instance_id)?;
@@ -131,9 +131,10 @@ pub(super) fn begin_launch(
         .unwrap()
         .entry(instance_id.to_string())
         .or_default() += 1;
+    let lease = Box::new(Lease(instance_id.to_string()));
     Some(Ok((
         entry.paths,
-        Box::new(Lease(instance_id.to_string())) as CodexLease,
+        CodexInstanceTab::new(instance_id, "one sign-in", lease),
     )))
 }
 

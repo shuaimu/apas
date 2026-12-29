@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::codex_instances::{CodexInstancePaths, InstanceEvent};
-use crate::terminal_pane::{CodexInstanceTab, CodexLease, CODEX_HOME_ENV};
+use crate::terminal_pane::{CodexInstanceTab, CODEX_HOME_ENV};
 use crate::transcript::CodexHome;
 use tokio::sync::broadcast;
 
@@ -29,13 +29,15 @@ fn begin_launch(
     instance_id: &str,
     project_id: Uuid,
     pane_id: u32,
-) -> Result<(CodexInstancePaths, CodexLease), String> {
+) -> Result<(CodexInstancePaths, CodexInstanceTab), String> {
     #[cfg(test)]
     if let Some(answer) = stand_in::begin_launch(instance_id) {
         return answer;
     }
-    crate::codex_instances::begin_launch(instance_id, project_id, pane_id)
-        .map(|(paths, lease)| (paths, Box::new(lease) as CodexLease))
+    let (paths, lease) = crate::codex_instances::begin_launch(instance_id, project_id, pane_id)?;
+    let sign_in = lease.sign_in().to_string();
+    let tab = CodexInstanceTab::new(instance_id, &sign_in, Box::new(lease));
+    Ok((paths, tab))
 }
 
 fn paths(instance_id: &str) -> Option<CodexInstancePaths> {
@@ -103,7 +105,7 @@ pub(super) fn begin(
     terminal_panes: &TerminalPanes,
 ) -> Result<(CodexInstancePaths, CodexInstanceTab), String> {
     match begin_launch(instance_id, project_id, pane_id) {
-        Ok((paths, lease)) => Ok((paths, CodexInstanceTab::new(instance_id, lease))),
+        Ok(started) => Ok(started),
         Err(status) => {
             // Nor may a process from before outlive the refusal.
             let previous = terminal_panes
