@@ -1,9 +1,11 @@
 "use client";
 
 import { RotateCcw } from "lucide-react";
-import type { CreationOperation, MachineWithProjects } from "@/lib/store";
+import { useStore, type CreationOperation, type MachineWithProjects } from "@/lib/store";
+import { CODEX_INSTANCES_CAPABILITY } from "@/lib/codexInstances";
 import { isMachineBehind, type ReleaseVersion } from "@/lib/daemonVersion";
-import { OverviewEmpty, OverviewSection, overviewButton } from "@/components/overview/OverviewElements";
+import { CodexInstancesPanel } from "@/components/codex/CodexInstancesPanel";
+import { OverviewEmpty, OverviewSection, overviewButton, overviewCard } from "@/components/overview/OverviewElements";
 import { MachineCard } from "./MachineCard";
 import { DeepseekKeyList } from "./DeepseekKeyList";
 import type { ConfirmRequest } from "./ConfirmDialog";
@@ -58,6 +60,7 @@ export function MachinesView({
   // The page passes the machines already in their order (`sortMachines`).
   const sorted = machines;
   const latest = versionText(latestVersion);
+  const codexLoginsSupported = useStore((state) => state.negotiatedCapabilities.has(CODEX_INSTANCES_CAPABILITY));
 
   const reported = machines.filter((entry) => typeof entry.daemonConnected === "boolean");
   const connectedCount = machines.filter((entry) => entry.daemonConnected === true).length;
@@ -115,6 +118,22 @@ export function MachinesView({
           </div>
         )}
       </OverviewSection>
+      {/* Also in a shared cluster: its machines take a member's own logins. */}
+      {codexLoginsSupported && sorted.length > 0 && (
+        <OverviewSection
+          title="Codex logins"
+          description="Further Codex logins kept on a machine, beside its own. A new Codex tab there can start on any of them."
+        >
+          <div className={`${overviewCard} divide-y divide-gray-100 dark:divide-gray-700/60`}>
+            {sorted.map(({ machine }) => (
+              <div key={machine.machineId} role="group" aria-label={`Codex logins of ${machine.hostname}`} className="px-4 py-3">
+                <h3 className="mb-1 break-all text-sm font-medium text-gray-900 dark:text-gray-100">{machine.hostname}</h3>
+                <CodexInstancesPanel machineId={machine.machineId} hostname={machine.hostname} />
+              </div>
+            ))}
+          </div>
+        </OverviewSection>
+      )}
       {!sharedView && sorted.length > 0 && (
         <DeepseekKeyList
           machines={sorted}
