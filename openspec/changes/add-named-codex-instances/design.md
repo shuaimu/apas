@@ -402,7 +402,7 @@ A project is on the machine, whether it runs or not, when one of these holds:
 
 On a shared home a daemon also lists the projects of the other machines there. That can only keep a login, never end one. A machine or project that is stopped or offline, and a database error, change nothing. The check runs where access changes, before anything in that request that can fail, and at every daemon report. When a project leaves the machine, the login therefore ends at the first report after the hour. Reports repeat about every 11 minutes.
 
-The command has `requested_by: None`. A daemon that answers "already signed out" or "no sign-in is under way" has nothing left to end, so the server does not ask it again. Any other refusal is logged and asked again after ten minutes. While an instance's state is `Unknown` the daemon names nobody; the server remembers who signed in last, so the login still ends with their access.
+The command has `requested_by: None`. A daemon that answers "already signed out" or "no sign-in is under way" has nothing left to end, so the server does not ask it again. Any other refusal is logged and asked again after ten minutes. While an instance's state is `Unknown` the daemon still names the person it recorded. If it names nobody, the server remembers who signed in last. Either way the login ends with their access, and the daemon can remove it (Decision 7).
 
 ### 11. Older versions
 
