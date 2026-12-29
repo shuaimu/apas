@@ -3,7 +3,7 @@
 import { useCallback, useId, useRef, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Bot, ChevronDown, LoaderCircle, RefreshCw, Repeat, Trash2 } from "lucide-react";
-import { paneKey } from "@/lib/store";
+import { paneKey, useStore } from "@/lib/store";
 import type { CliLifecycleInventory, CliLifecycleStatus, PaneConfig, PaneKind } from "@/lib/store";
 import { useIsLaunchProfileAllowed } from "@/lib/tabTypes";
 import { paneIsAwaitingAnswerStatus, paneIsWorkingStatus } from "@/lib/paneStatus";
@@ -27,6 +27,9 @@ import {
 import { autopilotMarkerLabel, type AutopilotListStatus } from "@/lib/autopilot";
 import { withLinesBeforeLast, type ProjectCloseAction, type ProjectOpenAction } from "@/lib/projectOpenState";
 import { useConfirmDialog } from "@/components/cluster/ConfirmDialog";
+import { CodexInstancePicker } from "@/components/codex/CodexInstancePicker";
+import { CodexInstancesDialog } from "@/components/codex/CodexInstancesPanel";
+import { codexFirstLoginOffered, codexLoginStepNeeded } from "@/lib/codexInstances";
 import { DELETE_PROJECT_LABEL } from "@/components/project/DeleteProjectDialog";
 
 /**
@@ -62,13 +65,16 @@ interface TabBarProps {
   onSelectTab: (paneId: number) => void;
   onCloseTab: (paneId: number) => void;
   /** `machine` is the machine picked in the new-tab menu's machine step;
-   *  absent when the step was not shown, which means the default machine. */
+   *  absent when the step was not shown, which means the default machine.
+   *  After the Codex login step it is always the machine whose logins were
+   *  shown, and `codexInstance` is the login chosen; absent means Default. */
   onAddTab: (
     provider?: string,
     model?: string,
     isolatedWorktree?: boolean,
     kind?: PaneKind,
     machine?: MachineChoice,
+    codexInstance?: string,
   ) => void;
   jobTabs?: ReactNode;
   overviewTab?: ReactNode;
@@ -948,6 +954,17 @@ function AddTabButton({
   // default, which is still sent. What each provider needs there is said on
   // the provider, since a machine without OMP still takes a Claude tab.
   const targetMachine = selectedMachine ?? (showMachineStep ? undefined : machineChoices?.defaultChoice);
+  // Codex has a login step where that machine keeps named logins. Everywhere
+  // else choosing Codex creates the tab at once.
+  const sessionId = useStore((state) => state.sessionId);
+  const targetMachineId = targetMachine?.machineId;
+  const targetLogins = useStore((state) => targetMachineId ? state.codexInstances[targetMachineId] : undefined);
+  // The machine whose logins are being chosen from, kept while the step is
+  // open: a login means something on one machine only.
+  const [loginStep, setLoginStep] = useState<{ machineId: string; hostname: string } | null>(null);
+  const [loginStepError, setLoginStepError] = useState<string | null>(null);
+  const [addingLogin, setAddingLogin] = useState<{ machineId: string; hostname: string } | null>(null);
+  const loginStepRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!showMenu) return;
@@ -965,18 +982,41 @@ function AddTabButton({
     };
   }, [showMenu]);
 
+  // The provider that was pressed is gone with the list it stood in.
+  useEffect(() => { if (loginStep) loginStepRef.current?.focus(); }, [loginStep]);
+
+  const closeLoginStep = () => { setLoginStep(null); setLoginStepError(null); };
   const toggleMenu = () => {
     const rect = buttonRef.current?.getBoundingClientRect();
     if (rect) setPosition({ top: rect.bottom + 4, left: Math.max(12, Math.min(rect.right - 288, window.innerWidth - 300)) });
     // Each opening starts from the default: the selected tab's machine.
     setMachineKey(null);
+    closeLoginStep();
+    setAddingLogin(null);
     setShowMenu((value) => !value);
   };
   const handlePick = (provider: string, model?: string) => {
     if (needsMachine || providerOfferOn(targetMachine, provider).disabledReason) return;
+    if (provider === "codex" && targetMachine?.machineId && codexLoginStepNeeded(targetLogins)) {
+      setLoginStep({ machineId: targetMachine.machineId, hostname: targetMachine.hostname });
+      return;
+    }
     onAddTab(provider, model, isolatedWorktree || undefined, "terminal", selectedMachine);
     setIsolatedWorktree(false);
     setShowMenu(false);
+  };
+  const createOnLogin = (codexInstance: string | undefined) => {
+    // Named, never left to the default: the login is one machine's.
+    const machine = machineChoices?.choices.find((choice) =>
+      choice.machineId === loginStep?.machineId && !choice.disabledReason);
+    if (!loginStep || !machine) {
+      setLoginStepError(`${loginStep?.hostname ?? "The machine"} cannot take a new tab now. Go back and choose where the tab runs.`);
+      return;
+    }
+    onAddTab("codex", undefined, isolatedWorktree || undefined, "terminal", machine, codexInstance);
+    setIsolatedWorktree(false);
+    setShowMenu(false);
+    closeLoginStep();
   };
   const providerEntries = [
     { provider: "claude", label: "Claude" },
@@ -1002,7 +1042,29 @@ function AddTabButton({
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
         </svg>
       </button>
-      {showMenu && (
+      {showMenu && loginStep && (
+        <div
+          ref={loginStepRef}
+          tabIndex={-1}
+          aria-label="Add agent choices"
+          className="fixed w-72 max-w-[calc(100vw-24px)] overflow-y-auto bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-lg py-1 z-50 outline-none"
+          style={{ ...position, maxHeight: `calc(100dvh - ${position.top + 12}px)` }}
+        >
+          <p className="break-words border-b border-gray-100 px-3 py-2 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400">New Codex tab on {loginStep.hostname}</p>
+          {/* Shown until the person leaves it, also while the machine's list
+              is gone for a moment after a lost connection. */}
+          <CodexInstancePicker
+            key={loginStep.machineId}
+            machineId={loginStep.machineId}
+            sessionId={sessionId}
+            hostname={loginStep.hostname}
+            onCreate={createOnLogin}
+            onBack={closeLoginStep}
+          />
+          {loginStepError && <p role="alert" className="px-3 pb-2 text-xs text-red-700 dark:text-red-300">{loginStepError}</p>}
+        </div>
+      )}
+      {showMenu && !loginStep && (
         <div
           aria-label="Add agent choices"
           className="fixed w-72 max-w-[calc(100vw-24px)] overflow-y-auto bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-lg py-1 z-50"
@@ -1025,7 +1087,7 @@ function AddTabButton({
           {providerEntries.map((entry) => {
             const offer: ProviderOffer = needsMachine ? {} : providerOfferOn(targetMachine, entry.provider);
             const detail = offer.disabledReason ?? offer.note;
-            return (
+            const button = (
               <button
                 type="button"
                 key={entry.model ? `${entry.provider}/${entry.model}` : entry.provider}
@@ -1043,9 +1105,38 @@ function AddTabButton({
                 ) : entry.label}
               </button>
             );
+            // The first named login is added from here; afterwards the login
+            // step offers it. The entry itself still creates the tab at once.
+            if (entry.provider !== "codex" || needsMachine || offer.disabledReason
+              || !targetMachine?.machineId || !codexFirstLoginOffered(targetLogins)) return button;
+            const { machineId, hostname } = targetMachine;
+            return (
+              <div key={entry.provider}>
+                {button}
+                <button
+                  type="button"
+                  aria-label={`Add a Codex login on ${hostname}`}
+                  onClick={() => setAddingLogin({ machineId, hostname })}
+                  className="-mt-1 min-h-9 w-full pb-1.5 pl-9 pr-3 text-left text-xs text-blue-700 hover:bg-gray-100 dark:text-blue-300 dark:hover:bg-gray-700"
+                >
+                  Add a login
+                </button>
+              </div>
+            );
           })}
           {!providerEntries.length && <p className="px-3 py-3 text-sm">No interactive provider is allowed by this project&apos;s launch policy.</p>}
         </div>
+      )}
+      {/* Inside this menu's element, so that a press in the dialog is not one
+          outside the menu. */}
+      {showMenu && addingLogin && (
+        <CodexInstancesDialog
+          machineId={addingLogin.machineId}
+          sessionId={sessionId}
+          hostname={addingLogin.hostname}
+          startAdding
+          onClose={() => setAddingLogin(null)}
+        />
       )}
     </div>
   );

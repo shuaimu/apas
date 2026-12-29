@@ -31,6 +31,10 @@ import { AutopilotStartDialog } from "@/components/tabs/AutopilotStartDialog";
 import { LoopPromptDialog } from "@/components/tabs/LoopPromptDialog";
 import { LOOP_PROMPT_ACTION_LABEL, LOOP_PROMPT_OFFLINE_TEXT, paneCanHaveLoopPrompt } from "@/lib/loopPrompt";
 import { AutopilotRequestNotices } from "@/components/tabs/AutopilotStatus";
+import { CodexInstancePicker } from "@/components/codex/CodexInstancePicker";
+import { CodexInstancesDialog } from "@/components/codex/CodexInstancesPanel";
+import { CodexTabLoginNotice, useCodexTabExits, useCodexTabLoginName } from "@/components/tabs/CodexTabLogin";
+import { codexFirstLoginOffered, codexLoginStepNeeded } from "@/lib/codexInstances";
 import { AskUserQuestionCard } from "@/components/tools/AskUserQuestionCard";
 import { ProjectWorkersWorkspace } from "@/components/workers/ProjectWorkersWorkspace";
 import { ConversationMarkdown } from "@/components/chat/ConversationMarkdown";
@@ -487,7 +491,15 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
   // The new-agent sheet's machine step, and the two confirmations that act on
   // a machine rather than a pane.
   const [machineKey, setMachineKey] = useState<string | null>(null);
-  const [cloneTarget, setCloneTarget] = useState<{ choice: MachineChoice; option: LaunchOption; copy: ConfirmationCopy } | null>(null);
+  const [cloneTarget, setCloneTarget] = useState<{ choice: MachineChoice; option: LaunchOption; codexInstance?: string; copy: ConfirmationCopy } | null>(null);
+  // The new-agent sheet's Codex login step: the machine whose logins are
+  // being chosen from, kept while the step is open, since a login means
+  // something on one machine only. And the first login being added from it.
+  const [loginStep, setLoginStep] = useState<{ machineId: string; hostname: string; option: LaunchOption } | null>(null);
+  const [addingLogin, setAddingLogin] = useState<{ machineId: string; hostname: string } | null>(null);
+  const loginStepRef = useRef<HTMLDivElement | null>(null);
+  // The provider that was tapped is gone with the list it stood in.
+  useEffect(() => { if (loginStep) loginStepRef.current?.focus(); }, [loginStep]);
   const [forgetTarget, setForgetTarget] = useState<{ machineId: string; hostname: string; copy: ConfirmationCopy } | null>(null);
   // The autopilot sheet that is open, and the tab it was opened for.
   const [autopilotSheet, setAutopilotSheet] = useState<{ kind: "start" | "stop" | "details"; paneId: number } | null>(null);
@@ -585,6 +597,14 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
   // default. What a provider needs there is said on the provider, as on
   // desktop: a machine without OMP still takes a Claude agent.
   const targetMachine = selectedMachine ?? (machineChoices.showChoice ? undefined : machineChoices.defaultChoice);
+  const targetMachineId = targetMachine?.machineId;
+  // Codex has a login step where that machine keeps named logins. Everywhere
+  // else choosing Codex creates the agent at once.
+  const targetLogins = useStore((state) => targetMachineId ? state.codexInstances[targetMachineId] : undefined);
+  const selectedLoginName = useCodexTabLoginName(selectedPane);
+  // Only the raw terminal shows a tab's terminal here, so ask how the
+  // selected tab's ended.
+  const codexTabExits = useCodexTabExits(paneConfigs, selectedPaneId);
   const launches = useMemo(
     () => Object.values(addPaneRequests)
       .filter((request) => request.sessionId === sessionId)
@@ -816,13 +836,36 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
     setActionError(null);
   };
 
-  const createPane = (option: LaunchOption) => {
+  const openNewPane = () => {
+    setMachineKey(null);
+    setLoginStep(null);
+    setAddingLogin(null);
+    setNewPaneOpen(true);
+  };
+
+  const createPane = (option: LaunchOption, login?: { machineId: string; codexInstance: string | undefined }) => {
     // The machine step's pick, else the default (the selected pane's
     // machine). A hidden step's default is a running instance, and is still
     // sent so the pane cannot land elsewhere; a default that would start the
-    // project is never hidden (`buildMachineChoices`).
-    const target = selectedMachine ?? machineChoices.defaultChoice;
-    if (providerOfferOn(target, option.provider).disabledReason) return;
+    // project is never hidden (`buildMachineChoices`). After the login step
+    // it is the machine whose logins were shown, never another one.
+    const target = login
+      ? machineChoices.choices.find((choice) => choice.machineId === login.machineId && !choice.disabledReason)
+      : selectedMachine ?? machineChoices.defaultChoice;
+    if (login && !target) {
+      setActionError(`${loginStep?.hostname ?? "The machine"} cannot take a new agent now. Nothing was created.`);
+      setNewPaneOpen(false);
+      return;
+    }
+    const unavailable = providerOfferOn(target, option.provider).disabledReason;
+    if (unavailable) {
+      // The list disables the provider and says why. The login step cannot.
+      if (login) {
+        setActionError(unavailable);
+        setNewPaneOpen(false);
+      }
+      return;
+    }
     if (target?.kind === "clone") {
       // Cloning onto a machine is confirmed on its own sheet first.
       const gitRemote = session?.gitRemote;
@@ -831,7 +874,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
         setActionError("This project has no repository to clone.");
         return;
       }
-      setCloneTarget({ choice: target, option, copy: cloneHereCopy(target.hostname, gitRemote, target.alsoStarts, target.projectOpen) });
+      setCloneTarget({ choice: target, option, codexInstance: login?.codexInstance, copy: cloneHereCopy(target.hostname, gitRemote, target.alsoStarts, target.projectOpen) });
       return;
     }
     if (!target && machineChoices.showChoice) {
@@ -850,6 +893,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
       false,
       option.kind,
       target?.machineId,
+      login?.codexInstance,
     );
     if (!result.success) {
       setActionError(result.error || "The pane could not be created.");
@@ -862,7 +906,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
 
   const confirmClone = () => {
     if (!cloneTarget) return;
-    const { choice, option } = cloneTarget;
+    const { choice, option, codexInstance } = cloneTarget;
     setCloneTarget(null);
     const gitRemote = session?.gitRemote;
     if (!choice.machineId || !gitRemote) {
@@ -884,6 +928,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
         isolatedWorktree: false,
         managed: false,
         kind: option.kind,
+        codexInstance,
       },
     );
     setActionError(result.success ? null : result.error || "The clone could not be requested.");
@@ -1123,7 +1168,7 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
             )}
             {workspace.tabs}
           </div>
-          <button type="button" aria-label="Add agent" onClick={() => { setMachineKey(null); setNewPaneOpen(true); }} className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#6d5efc] text-white"><Plus className="h-4 w-4" /></button>
+          <button type="button" aria-label="Add agent" onClick={openNewPane} className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#6d5efc] text-white"><Plus className="h-4 w-4" /></button>
           {/* Hidden on the Overview, whose actions are its own, while a tab
               chip leads back. A project with no tabs has no chip, and the
               Overview is remembered per project, so there this is the only
@@ -1149,6 +1194,11 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
             {projectOpenModel.stateLabel}
           </span>
         </div>
+        {/* Which login the selected tab spends. Only for a tab on a named
+            one, and only for people who may see its name. */}
+        {selectedLoginName && !workspace.active && (
+          <p className="mt-1 truncate text-xs text-[#686873] dark:text-[#aaaab6]">Codex login: <span className="font-bold">{selectedLoginName}</span></p>
+        )}
       </div>
 
       {actionError && <div className="mx-4 mt-3 flex shrink-0 items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"><AlertTriangle className="h-4 w-4 shrink-0" /> {actionError}</div>}
@@ -1191,6 +1241,22 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
             </div>
           )}
         </div>
+      )}
+
+      {/* The tab's Codex login is signed out or gone. Shown over the raw
+          terminal too, whose own line cannot offer Sign in. */}
+      {selectedPane?.provider === "codex" && selectedPane.codex_instance && (
+        <CodexTabLoginNotice
+          key={`${sessionId}:${selectedPane.pane_id}`}
+          variant="mobile"
+          pane={selectedPane}
+          sessionId={sessionId}
+          hostname={selectedHost?.hostname ?? selectedPane.hostname ?? "its machine"}
+          exitStatus={codexTabExits[selectedPane.pane_id]}
+          // The machine must run the project before the login matters.
+          hidden={Boolean(selectedRefusal) || workspace.active}
+          onReboot={() => setRebootTarget(selectedPane)}
+        />
       )}
 
       <AddPaneLaunches launches={launches} onDismiss={dismissAddPaneRequest} variant="mobile" />
@@ -1412,7 +1478,30 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
       </div>
       </div>
 
-      {newPaneOpen && (
+      {newPaneOpen && loginStep && (
+        <div className="fixed inset-0 z-[95] flex items-end bg-black/45" onClick={() => setNewPaneOpen(false)}>
+          <div ref={loginStepRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Add agent" onClick={(event) => event.stopPropagation()} className="max-h-[82dvh] w-full overflow-y-auto rounded-t-[1.4rem] border-t border-[#dedee7] bg-[#f7f7fa] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl outline-none dark:border-[#383842] dark:bg-[#111115]">
+            <div className="flex items-center justify-between"><div className="min-w-0"><h2 className="text-xl font-extrabold">Add agent</h2><p className="mt-1 break-words text-sm text-[#686873] dark:text-[#aaaab6]">{loginStep.option.label} on {loginStep.hostname}</p></div><button type="button" aria-label="Close add agent" onClick={() => setNewPaneOpen(false)} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg hover:bg-[#efeff5] dark:hover:bg-[#25252d]"><X className="h-5 w-5" /></button></div>
+            {/* Shown until the person leaves it, also while the machine's
+                list is gone for a moment after a lost connection. */}
+            <div className="mt-3 rounded-2xl border border-[#dedee7] bg-white py-1 dark:border-[#383842] dark:bg-[#1b1b21]">
+              <CodexInstancePicker
+                key={loginStep.machineId}
+                machineId={loginStep.machineId}
+                sessionId={sessionId}
+                hostname={loginStep.hostname}
+                onCreate={(codexInstance) => {
+                  workspace.selectInteractive();
+                  createPane(loginStep.option, { machineId: loginStep.machineId, codexInstance });
+                }}
+                onBack={() => setLoginStep(null)}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {newPaneOpen && !loginStep && (
         <div className="fixed inset-0 z-[95] flex items-end bg-black/45" onClick={() => setNewPaneOpen(false)}>
           <div role="dialog" aria-modal="true" aria-label="Add agent" onClick={(event) => event.stopPropagation()} className="max-h-[82dvh] w-full overflow-y-auto rounded-t-[1.4rem] border-t border-[#dedee7] bg-[#f7f7fa] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl dark:border-[#383842] dark:bg-[#111115]">
             <div className="flex items-center justify-between"><div><h2 className="text-xl font-extrabold">Add agent</h2><p className="mt-1 text-sm text-[#686873] dark:text-[#aaaab6]">Choose a profile allowed by this project's cluster policy.</p></div><button type="button" aria-label="Close add agent" onClick={() => setNewPaneOpen(false)} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg hover:bg-[#efeff5] dark:hover:bg-[#25252d]"><X className="h-5 w-5" /></button></div>
@@ -1451,13 +1540,20 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
             <div className="mt-4 space-y-2">
               {launchOptions.map((option) => {
                 const offer: ProviderOffer = needsMachine ? {} : providerOfferOn(targetMachine, option.provider);
-                return (
+                const button = (
                   <button
                     key={option.key}
                     type="button"
                     disabled={needsMachine || Boolean(offer.disabledReason)}
                     title={offer.disabledReason ?? offer.noteTitle}
-                    onClick={() => { workspace.selectInteractive(); createPane(option); }}
+                    onClick={() => {
+                      if (option.provider === "codex" && targetMachine?.machineId && codexLoginStepNeeded(targetLogins)) {
+                        setLoginStep({ machineId: targetMachine.machineId, hostname: targetMachine.hostname, option });
+                        return;
+                      }
+                      workspace.selectInteractive();
+                      createPane(option);
+                    }}
                     className="flex w-full items-center justify-between rounded-2xl border border-[#dedee7] bg-white p-3.5 text-left disabled:opacity-40 dark:border-[#383842] dark:bg-[#1b1b21]"
                   >
                     <span>
@@ -1467,9 +1563,39 @@ export function MobileSessionActivity({ connected, onBack, onReconnect }: Mobile
                     <Plus className="h-5 w-5 text-[#6d5efc]" />
                   </button>
                 );
+                // The first named login is added from here; afterwards the
+                // login step offers it. The entry itself still creates the
+                // agent at once.
+                if (option.provider !== "codex" || needsMachine || offer.disabledReason
+                  || !targetMachine?.machineId || !codexFirstLoginOffered(targetLogins)) return button;
+                const { machineId, hostname } = targetMachine;
+                return (
+                  <div key={option.key}>
+                    {button}
+                    <button
+                      type="button"
+                      aria-label={`Add a Codex login on ${hostname}`}
+                      onClick={() => setAddingLogin({ machineId, hostname })}
+                      className="min-h-11 px-3.5 text-sm font-bold text-[#6d5efc] dark:text-[#a79dff]"
+                    >
+                      Add a login
+                    </button>
+                  </div>
+                );
               })}
               {launchOptions.length === 0 && <div className="rounded-2xl border border-[#dedee7] bg-white p-4 text-sm text-[#686873] dark:border-[#383842] dark:bg-[#1b1b21] dark:text-[#aaaab6]">Waiting for the project's launch policy, or no profiles are currently allowed.</div>}
             </div>
+            {/* Inside the sheet, whose backdrop would close it on a tap in
+                the dialog. */}
+            {addingLogin && (
+              <CodexInstancesDialog
+                machineId={addingLogin.machineId}
+                sessionId={sessionId}
+                hostname={addingLogin.hostname}
+                startAdding
+                onClose={() => setAddingLogin(null)}
+              />
+            )}
           </div>
         </div>
       )}
