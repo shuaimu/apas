@@ -2,8 +2,8 @@
 
 use super::*;
 use std::io::Write;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use std::sync::{Arc, Mutex};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const FREE: &str = "0000000000b0";
 const USED: &str = "0000000000b1";
@@ -129,6 +129,7 @@ async fn a_code_with_a_foreign_link_is_dropped() {
     let w = world().await;
     let mut daemon = w.daemon_here().await;
     let (mut owner, _) = w.viewer(w.owner).await;
+    w.start_sign_in(&mut daemon, w.here, w.owner, FREE).await;
     for link in [
         "https://auth.openai.com.evil.example/codex/device",
         "http://auth.openai.com/codex/device",
@@ -313,6 +314,121 @@ async fn a_report_is_cleaned_before_it_is_kept() {
     assert_eq!(view.instances[1].instance_id, format!("{:012x}", 0));
 }
 
+/// No text of a daemon's is kept or passed on longer than a real one can be.
+#[tokio::test]
+async fn a_daemons_texts_are_cut_to_length() {
+    let w = world().await;
+    let mut daemon = w.daemon_here().await;
+    let (mut owner, _) = w.viewer(w.owner).await;
+    // Two bytes each, so that a cut in the middle of one would panic.
+    let long = "\u{e9}".repeat(100_000);
+    let cut = |most: usize| "\u{e9}".repeat(most);
+    let window = || {
+        Some(shared::UsageLimitWindow {
+            utilization: 0.5,
+            resets_at: Some(long.clone()),
+        })
+    };
+    w.start_sign_in(&mut daemon, w.here, w.owner, FREE).await;
+    let report = CodexMachineReport {
+        unavailable_reason: Some(long.clone()),
+        instances: vec![
+            CodexInstanceReport {
+                name: long.clone(),
+                failure: Some(CodexSignInFailure {
+                    requested_by: w.owner,
+                    message: long.clone(),
+                }),
+                ..signed_out(FREE)
+            },
+            CodexInstanceReport {
+                signed_in_at: Some(long.clone()),
+                account: Some(CodexAccountLabel {
+                    email: Some(long.clone()),
+                    plan: Some(long.clone()),
+                }),
+                limits: Some(shared::UsageLimits {
+                    five_hour: window(),
+                    seven_day: window(),
+                    fetched_at: Some(long.clone()),
+                    usage_limited: Some(shared::UsageLimited {
+                        window: long.clone(),
+                        resets_at: Some(long.clone()),
+                        model: Some(long.clone()),
+                    }),
+                }),
+                ..signed_in(USED, None)
+            },
+        ],
+    };
+    daemon
+        .send(&DaemonToServer::CodexInstances {
+            report: Box::new(report),
+        })
+        .await;
+    let view = owner.view(w.here, "the report", |_| true).await;
+    assert_eq!(view.unavailable_reason, Some(cut(500)));
+    let [free, used] = &view.instances[..] else {
+        panic!("expected two instances");
+    };
+    assert_eq!(free.name, cut(40));
+    assert_eq!(free.failure, Some(cut(500)));
+    assert_eq!(used.signed_in_at, None);
+    let label = Some(cut(254));
+    let account = used.account.as_ref().unwrap();
+    assert_eq!((&account.email, &account.plan), (&label, &label));
+    let limits = used.limits.as_ref().unwrap();
+    let limited = limits.usage_limited.as_ref().unwrap();
+    assert_eq!(Some(&limited.window), label.as_ref());
+    for kept in [
+        &limits.five_hour.as_ref().unwrap().resets_at,
+        &limits.seven_day.as_ref().unwrap().resets_at,
+        &limits.fetched_at,
+        &limited.resets_at,
+        &limited.model,
+    ] {
+        assert_eq!(kept, &label);
+    }
+
+    // A code is typed as it is, so one that is too long is not shown at all.
+    w.start_sign_in(&mut daemon, w.here, w.owner, FREE).await;
+    let code = |link: String, user_code: String, expires_at: &str| CodexInstanceReport {
+        pending: Some(CodexPendingSignIn {
+            requested_by: w.owner,
+            code: Some(CodexDeviceCode {
+                verification_url: link,
+                user_code,
+                expires_at: expires_at.to_string(),
+            }),
+        }),
+        ..signed_out(FREE)
+    };
+    let good = "2026-12-28T18:15:00Z";
+    for (report, shown) in [
+        (code(LINK.into(), "W".repeat(32), good), true),
+        (code(LINK.into(), "W".repeat(33), good), false),
+        (code(LINK.into(), String::new(), good), false),
+        (
+            code(format!("{LINK}?{long}"), USER_CODE.into(), good),
+            false,
+        ),
+        (code(LINK.into(), USER_CODE.into(), "soon"), false),
+        (code(LINK.into(), USER_CODE.into(), good), true),
+    ] {
+        daemon.report(vec![report]).await;
+        let view = owner.view(w.here, "the sign-in", |_| true).await;
+        let signing_in = view.instances[0].signing_in.as_ref().unwrap();
+        assert!(signing_in.mine);
+        assert_eq!(signing_in.code.is_some(), shown);
+    }
+
+    // And the reason of an answer.
+    owner.ask(w.here, None, "1", rename(FREE, "Other")).await;
+    let command = daemon.command().await;
+    daemon.answer(&command.request_id, refused(long)).await;
+    assert_eq!(owner.receipt("1").await, refused(cut(500)));
+}
+
 /// Older peers are never sent, and never believed about, any of this.
 #[tokio::test]
 async fn an_older_viewer_daemon_or_cli_gets_no_new_frame() {
@@ -422,6 +538,7 @@ async fn a_machine_that_changes_account_takes_no_list_with_it() {
         .await;
     let view = after.view(w.here, "the new list", |_| true).await;
     assert!(view.is_owner && view.instances.len() == 2);
+    assert_eq!(view.instances[0].signed_in_by_email, None);
     let command = taken.command().await;
     assert_eq!(
         (command.requested_by, command.action),

@@ -14,13 +14,14 @@
 //! under an id made here, which leads back to one connection and the id it
 //! used.
 
+use super::codex_people::{CodexLogin, CodexPeople};
 use super::SessionManager;
 use dashmap::DashMap;
 use shared::{
     CodexInstanceAction, CodexInstanceCommand, CodexInstancesView, CodexMachineReport,
-    CodexSignInState, ServerToDaemon, ServerToWeb, CODEX_INSTANCES_CAPABILITY,
+    MachineProjectInfo, ServerToDaemon, ServerToWeb, CODEX_INSTANCES_CAPABILITY,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, OwnedMutexGuard};
@@ -31,6 +32,15 @@ use uuid::Uuid;
 /// each report would repeat a sign-out that is still running, and would loop
 /// on one that fails.
 const ENDED_LOGIN_RETRY: Duration = Duration::from_secs(600);
+
+/// How long a project still counts as hosted on a machine whose daemon stopped
+/// listing it. A daemon that could not read its registry for a moment lists
+/// too little, and nobody may be signed out for that.
+const PROJECT_GONE_AFTER: Duration = Duration::from_secs(3600);
+
+/// The most such projects kept for a machine. No real one has as many, and a
+/// daemon that lists others each time must not fill the server's memory.
+const UNLISTED_PROJECTS_MAX: usize = 1000;
 
 /// How long a command is remembered. Its requester is told much sooner that it
 /// is not confirmed, but an answer that comes late is still recorded in the
@@ -57,10 +67,23 @@ struct CodexMachine {
     /// unknown, not an empty list. A daemon says itself which machine it is,
     /// so a report counts only while that account owns the machine: another
     /// one must not be shown its names.
+    /// It names only people the server knows to be behind a sign-in.
     report: Option<(Uuid, Arc<CodexMachineReport>)>,
+    people: CodexPeople,
     /// What the machine was asked to end because its person lost access, by
     /// instance, person and kind.
-    ending: HashMap<(String, Uuid, CodexLoginEnd), Instant>,
+    ending: HashMap<(String, Uuid, CodexLoginEnd), EndAsked>,
+    /// Since when its daemon does not list a project that it listed before.
+    unlisted: HashMap<String, Instant>,
+}
+
+struct EndAsked {
+    at: Instant,
+    /// The machine answered that there is nothing left to end.
+    done: bool,
+    /// The audit history has it. A login that cannot be removed is asked for
+    /// again and again.
+    recorded: bool,
 }
 
 /// What ends when a person loses access. Kept apart, because a sign-in can
@@ -93,10 +116,15 @@ pub(crate) struct CodexRequester {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexRequestOrigin {
     Person(CodexRequester),
-    /// The server ends the login of `person`, who lost access.
+    /// The server ends the login or the sign-in of `person`, who lost access.
+    /// Not `known`: the machine names them, and the server does not know that
+    /// it was them.
     AccessEnded {
         person: Uuid,
+        known: bool,
     },
+    /// The server cancels a sign-in it passed on for nobody.
+    NotAsked,
 }
 
 /// A command sent to a daemon, kept until it is answered.
@@ -161,6 +189,7 @@ impl SessionManager {
         machine.supported = supported;
         if !supported {
             machine.report = None;
+            machine.people = CodexPeople::default();
         }
     }
 
@@ -191,37 +220,77 @@ impl SessionManager {
         }
     }
 
+    /// The people `report` names who are believed only if they have access to
+    /// the machine now. [`Self::store_codex_report`] takes the answers.
+    pub(crate) fn codex_people_to_check(
+        &self,
+        machine_id: &Uuid,
+        account: Uuid,
+        report: &CodexMachineReport,
+    ) -> Vec<Uuid> {
+        self.codex_instances
+            .machines
+            .get(machine_id)
+            .map(|machine| {
+                let previous = machine
+                    .report
+                    .as_ref()
+                    .filter(|(before, _)| *before == account);
+                machine
+                    .people
+                    .to_check(report, previous.map(|(_, report)| &**report))
+            })
+            .unwrap_or_default()
+    }
+
     /// Keep what `machine_id`'s daemon reported on the connection of
-    /// `account`, and return the report of the same account it replaces.
+    /// `account`, without the people the server does not know to be there.
+    /// Returns each sign-in this report completed, once.
     pub(crate) fn store_codex_report(
         &self,
         machine_id: Uuid,
         account: Uuid,
-        report: CodexMachineReport,
-    ) -> Option<Arc<CodexMachineReport>> {
+        mut report: CodexMachineReport,
+        access: &HashMap<Uuid, bool>,
+    ) -> Vec<(String, Uuid)> {
         let mut machine = self.codex_instances.machines.entry(machine_id).or_default();
+        let machine = &mut *machine;
+        let previous = machine
+            .report
+            .take()
+            .filter(|(before, _)| *before == account);
+        let completed = machine.people.settle(
+            account,
+            &mut report,
+            previous.as_ref().map(|(_, report)| &**report),
+            access,
+        );
         // A login or sign-in that is gone has ended. If the same person signs
         // in again later, that login is looked at afresh.
-        machine.ending.retain(|(instance_id, person, end), _| {
-            report.instances.iter().any(|instance| {
-                instance.instance_id == *instance_id
-                    && match end {
-                        CodexLoginEnd::SignOut => {
-                            instance.state != CodexSignInState::SignedOut
-                                && instance.signed_in_by == Some(*person)
-                        }
-                        CodexLoginEnd::CancelSignIn => instance
+        let people = &machine.people;
+        machine
+            .ending
+            .retain(|(instance_id, person, end), _| match end {
+                CodexLoginEnd::SignOut => people.has_login(instance_id, *person),
+                CodexLoginEnd::CancelSignIn => report.instances.iter().any(|instance| {
+                    instance.instance_id == *instance_id
+                        && instance
                             .pending
                             .as_ref()
-                            .is_some_and(|pending| pending.requested_by == *person),
-                    }
-            })
-        });
-        machine
-            .report
-            .replace((account, Arc::new(report)))
-            .filter(|(before, _)| *before == account)
-            .map(|(_, report)| report)
+                            .is_some_and(|pending| pending.requested_by == *person)
+                }),
+            });
+        machine.report = Some((account, Arc::new(report)));
+        completed
+    }
+
+    /// Whose logins `machine_id` said it has in its last report.
+    pub(crate) fn codex_logins(&self, machine_id: &Uuid) -> Vec<CodexLogin> {
+        self.codex_instances
+            .machines
+            .get(machine_id)
+            .map(|machine| machine.people.logins().collect())
+            .unwrap_or_default()
     }
 
     /// Whether to ask `machine_id` now to end `person`'s login or sign-in on
@@ -236,15 +305,60 @@ impl SessionManager {
     ) -> bool {
         let mut machine = self.codex_instances.machines.entry(machine_id).or_default();
         let key = (instance_id.to_string(), person, end);
-        if machine
-            .ending
-            .get(&key)
-            .is_some_and(|asked| asked.elapsed() < ENDED_LOGIN_RETRY)
-        {
-            return false;
+        match machine.ending.entry(key) {
+            Entry::Occupied(mut asked) => {
+                let asked = asked.get_mut();
+                if asked.done || asked.at.elapsed() < ENDED_LOGIN_RETRY {
+                    return false;
+                }
+                asked.at = Instant::now();
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(EndAsked {
+                    at: Instant::now(),
+                    done: false,
+                    recorded: false,
+                });
+            }
         }
-        machine.ending.insert(key, Instant::now());
         true
+    }
+
+    /// The machine answered that `person` has nothing left on `instance_id`
+    /// to end. It is not asked again, whatever it reports, until a report
+    /// without it or a new registration.
+    pub(crate) fn codex_login_ended(
+        &self,
+        machine_id: &Uuid,
+        instance_id: &str,
+        person: Uuid,
+        end: CodexLoginEnd,
+    ) {
+        if let Some(mut machine) = self.codex_instances.machines.get_mut(machine_id) {
+            let key = (instance_id.to_string(), person, end);
+            if let Some(asked) = machine.ending.get_mut(&key) {
+                asked.done = true;
+            }
+        }
+    }
+
+    /// Whether the audit history still needs a row for this automatic
+    /// sign-out. True once for each login.
+    pub(crate) fn record_codex_sign_out(
+        &self,
+        machine_id: &Uuid,
+        instance_id: &str,
+        person: Uuid,
+    ) -> bool {
+        self.codex_instances
+            .machines
+            .get_mut(machine_id)
+            .and_then(|mut machine| {
+                let key = (instance_id.to_string(), person, CodexLoginEnd::SignOut);
+                let asked = machine.ending.get_mut(&key)?;
+                Some(!std::mem::replace(&mut asked.recorded, true))
+            })
+            .unwrap_or(true)
     }
 
     /// The command was not sent after all.
@@ -286,9 +400,17 @@ impl SessionManager {
         let id = Uuid::new_v4().to_string();
         let requested_by = match &origin {
             CodexRequestOrigin::Person(requester) => Some(requester.user_id),
-            CodexRequestOrigin::AccessEnded { .. } => None,
+            CodexRequestOrigin::AccessEnded { .. } | CodexRequestOrigin::NotAsked => None,
         };
-        // Kept before the frame goes out, so the answer finds it.
+        // Both kept before the frame goes out, so what follows finds them.
+        if let Some(person) = requested_by {
+            self.codex_instances
+                .machines
+                .entry(machine_id)
+                .or_default()
+                .people
+                .asked(&id, owner, person, &action);
+        }
         self.codex_instances.requests.insert(
             id.clone(),
             CodexRequest {
@@ -309,9 +431,16 @@ impl SessionManager {
         };
         if sender.try_send(frame).is_err() {
             self.codex_instances.requests.remove(&id);
+            self.codex_request_answered(&machine_id, &id, false);
             return None;
         }
         Some(id)
+    }
+
+    fn codex_request_answered(&self, machine_id: &Uuid, id: &str, accepted: bool) {
+        if let Some(mut machine) = self.codex_instances.machines.get_mut(machine_id) {
+            machine.people.answered(id, accepted);
+        }
     }
 
     /// The request `machine_id`'s daemon answered, and the requester still
@@ -321,11 +450,13 @@ impl SessionManager {
         &self,
         machine_id: &Uuid,
         id: &str,
+        accepted: bool,
     ) -> Option<(CodexRequest, Option<CodexRequester>)> {
         let (_, request) = self
             .codex_instances
             .requests
             .remove_if(id, |_, request| request.machine_id == *machine_id)?;
+        self.codex_request_answered(machine_id, id, accepted);
         let waiting = match &request.origin {
             CodexRequestOrigin::Person(requester) if !request.given_up => Some(requester.clone()),
             _ => None,
@@ -519,6 +650,65 @@ impl SessionManager {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// As if `time` had passed since everything that is remembered of
+    /// `machine_id`.
+    #[cfg(test)]
+    pub(crate) fn let_codex_time_pass(&self, machine_id: &Uuid, time: Duration) {
+        let mut machine = self
+            .codex_instances
+            .machines
+            .get_mut(machine_id)
+            .expect("the machine is known");
+        machine.people.let_time_pass(time);
+        for asked in machine.ending.values_mut() {
+            asked.at -= time;
+        }
+        for since in machine.unlisted.values_mut() {
+            *since -= time;
+        }
+    }
+
+    /// `machine_id`'s daemon sent its inventory, which replaced `before`.
+    pub(super) fn codex_projects_listed(
+        &self,
+        machine_id: &Uuid,
+        before: Option<&[MachineProjectInfo]>,
+    ) {
+        let listed = self.projects_listed_by(machine_id);
+        let mut machine = self
+            .codex_instances
+            .machines
+            .entry(*machine_id)
+            .or_default();
+        machine.unlisted.retain(|project_id, since| {
+            !listed.contains(project_id) && since.elapsed() < PROJECT_GONE_AFTER
+        });
+        for project in before.into_iter().flatten() {
+            if !listed.contains(&project.project_id)
+                && machine.unlisted.len() < UNLISTED_PROJECTS_MAX
+            {
+                machine
+                    .unlisted
+                    .insert(project.project_id.clone(), Instant::now());
+            }
+        }
+    }
+
+    /// Whether `machine_id` runs the project or its daemon lists it, or did
+    /// within [`PROJECT_GONE_AFTER`]. A project that is only stopped is
+    /// listed.
+    pub(crate) fn machine_hosts_project(&self, machine_id: &Uuid, project_id: &str) -> bool {
+        self.project_session_ids(project_id)
+            .iter()
+            .any(|session_id| self.machine_has_project(machine_id, session_id, project_id))
+            || self
+                .codex_instances
+                .machines
+                .get(machine_id)
+                .and_then(|machine| machine.unlisted.get(project_id).copied())
+                .is_some_and(|since| since.elapsed() < PROJECT_GONE_AFTER)
     }
 
     /// Whether `machine_id` runs an instance of the session or its daemon

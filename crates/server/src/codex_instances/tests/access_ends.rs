@@ -19,6 +19,13 @@ fn logins(person: Uuid, owner: Uuid) -> Vec<CodexInstanceReport> {
     ]
 }
 
+/// The machine reports [`logins`], after `person` started the sign-in.
+async fn report_logins(w: &World, daemon: &mut Daemon, person: Uuid) {
+    w.start_sign_in(daemon, w.here, person, SIGNING_IN).await;
+    daemon.report(logins(person, w.owner)).await;
+    w.handled(daemon, w.here, HERE).await;
+}
+
 /// What ending `person`'s access asks of the machine, in the server's name.
 fn ended() -> Vec<(Option<Uuid>, CodexInstanceAction)> {
     vec![(None, sign_out(THEIRS)), (None, cancel(SIGNING_IN))]
@@ -43,10 +50,12 @@ enum End {
     ProjectTransferredByOwner,
     ProjectTransferredByOperator,
     ProjectTransferredByAdministrator,
+    ProjectSuspendedByOperator,
+    ProjectSuspendedByAdministrator,
     ProjectDeleted,
 }
 
-const EVERY_END: [End; 11] = [
+const EVERY_END: [End; 13] = [
     End::ClusterMembershipRevoked,
     End::MachineTakenAway,
     End::RemovedFromProjectByOwner,
@@ -57,6 +66,8 @@ const EVERY_END: [End; 11] = [
     End::ProjectTransferredByOwner,
     End::ProjectTransferredByOperator,
     End::ProjectTransferredByAdministrator,
+    End::ProjectSuspendedByOperator,
+    End::ProjectSuspendedByAdministrator,
     End::ProjectDeleted,
 ];
 
@@ -79,6 +90,12 @@ impl End {
 
     /// End it the way people do. A project goes to `heir`.
     async fn happen(self, w: &World, person: Uuid, heir: Uuid) {
+        let (status, text) = self.ask(w, person, heir).await;
+        assert!(status.is_success(), "{self:?}: {status} {text}");
+        assert!(!text.contains("\"success\":false"), "{self:?}: {text}");
+    }
+
+    async fn ask(self, w: &World, person: Uuid, heir: Uuid) -> (reqwest::StatusCode, String) {
         let owner = w.token(w.owner);
         let admin = w.admin_token().await;
         let project = w.project;
@@ -144,6 +161,18 @@ impl End {
                 format!("/admin/projects/{project}/owner"),
                 serde_json::json!({ "user_id": heir }),
             ),
+            End::ProjectSuspendedByOperator => (
+                owner,
+                Method::PATCH,
+                format!("/cluster/projects/{project}/lifecycle"),
+                serde_json::json!({ "status": "suspended" }),
+            ),
+            End::ProjectSuspendedByAdministrator => (
+                admin,
+                Method::PATCH,
+                format!("/admin/projects/{project}/lifecycle"),
+                serde_json::json!({ "status": "suspended" }),
+            ),
             End::ProjectDeleted => (
                 owner,
                 Method::POST,
@@ -151,7 +180,7 @@ impl End {
                 serde_json::json!({ "confirmation": project }),
             ),
         };
-        w.http(&token, method, &path, body).await;
+        w.http_answer(&token, method, &path, body).await
     }
 }
 
@@ -168,8 +197,7 @@ async fn logins_end_at_once_however_access_ends() {
         let heir = w.person("heir").await;
         end.grant(&w, "person", person).await;
         w.share_project(w.project, heir).await;
-        daemon.report(logins(person, w.owner)).await;
-        w.handled(&mut daemon, w.here, HERE).await;
+        report_logins(&w, &mut daemon, person).await;
         assert_eq!(
             w.commands(&mut daemon, w.here).await,
             vec![],
@@ -223,8 +251,7 @@ async fn logins_end_when_an_offline_machine_returns_however_access_ended() {
         let heir = w.person("heir").await;
         end.grant(&w, "person", person).await;
         w.share_project(w.project, heir).await;
-        daemon.report(logins(person, w.owner)).await;
-        w.handled(&mut daemon, w.here, HERE).await;
+        report_logins(&w, &mut daemon, person).await;
         w.disconnect(daemon, w.here).await;
 
         end.happen(&w, person, heir).await;
@@ -249,69 +276,46 @@ async fn a_new_project_owner_is_checked_like_its_members() {
     let mut daemon = w.daemon_here().await;
     let heir = w.person("heir").await;
     w.share_project(w.project, heir).await;
-    daemon.report(logins(heir, w.owner)).await;
-    w.handled(&mut daemon, w.here, HERE).await;
+    report_logins(&w, &mut daemon, heir).await;
     End::ProjectTransferredByOwner.happen(&w, heir, heir).await;
     assert_eq!(asked(&w.commands(&mut daemon, w.here).await), ended());
 }
 
-/// Losing one of several ways in, or a state that passes, signs nobody out.
+/// Losing one of several ways to the machine signs nobody out. Losing the last
+/// one does, also when something else of the same owner's is still shared.
 #[tokio::test]
-async fn a_login_stays_while_anything_still_gives_access() {
+async fn a_login_stays_until_the_last_way_to_the_machine_ends() {
     let w = world().await;
     let mut daemon = w.daemon_here().await;
+    let (mut elsewhere, _) = w
+        .daemon_as(w.owner, w.elsewhere, ELSEWHERE, &[], DAEMON)
+        .await;
     let person = w.person("person").await;
     let second = w.project_of(w.owner, w.owner).await;
-    w.share_project(w.project, person).await;
-    w.share_project(second, person).await;
-    w.join_cluster("person", &[w.here]).await;
-    daemon.report(logins(person, w.owner)).await;
-    w.handled(&mut daemon, w.here, HERE).await;
-    let (mut viewer, _) = w.viewer(person).await;
-    viewer.attach(w.project).await;
-    let owner = w.token(w.owner);
+    let only_elsewhere = w.project_of(w.owner, w.owner).await;
+    for (daemon, projects) in [
+        (&mut daemon, vec![listed(&w.project), listed(&second)]),
+        (&mut elsewhere, vec![listed(&only_elsewhere)]),
+    ] {
+        daemon.send(&DaemonToServer::Heartbeat { projects }).await;
+    }
+    for project in [w.project, second, only_elsewhere] {
+        w.share_project(project, person).await;
+    }
+    w.join_cluster("person", &[w.here, w.elsewhere]).await;
+    w.handled(&mut elsewhere, w.elsewhere, ELSEWHERE).await;
+    report_logins(&w, &mut daemon, person).await;
 
-    // Two shares and the cluster. One share ends, then the cluster.
-    End::RemovedFromProjectByOwner
-        .happen(&w, person, person)
-        .await;
-    assert_eq!(w.commands(&mut daemon, w.here).await, vec![], "one of two");
-    End::ClusterMembershipRevoked
-        .happen(&w, person, person)
-        .await;
-    assert_eq!(w.commands(&mut daemon, w.here).await, vec![], "the cluster");
-    // They no longer reach the machine from anywhere now, but the project
-    // that remains is still the owner's: the login stays.
-    assert_eq!(
-        codex_access(&w.state, person, w.here, Some(w.project)).await,
-        CodexAccess::None
-    );
-    daemon.report(logins(person, w.owner)).await;
-    w.handled(&mut daemon, w.here, HERE).await;
-    assert_eq!(w.commands(&mut daemon, w.here).await, vec![], "at a report");
-
-    // Suspending the project that remains is a passing state.
+    // One share ends, then the machine in the cluster, but not the other one.
+    for end in [End::RemovedFromProjectByOwner, End::MachineTakenAway] {
+        end.happen(&w, person, person).await;
+        daemon.report(logins(person, w.owner)).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        assert_eq!(w.commands(&mut daemon, w.here).await, vec![], "{end:?}");
+    }
+    // They still have the owner's other machine and a project on it.
     w.http(
-        &owner,
-        Method::PATCH,
-        &format!("/cluster/projects/{second}/lifecycle"),
-        serde_json::json!({ "status": "suspended" }),
-    )
-    .await;
-    daemon.report(logins(person, w.owner)).await;
-    w.handled(&mut daemon, w.here, HERE).await;
-    assert_eq!(w.commands(&mut daemon, w.here).await, vec![], "suspended");
-
-    // The last one ends.
-    w.http(
-        &owner,
-        Method::PATCH,
-        &format!("/cluster/projects/{second}/lifecycle"),
-        serde_json::json!({ "status": "active" }),
-    )
-    .await;
-    w.http(
-        &owner,
+        &w.token(w.owner),
         Method::DELETE,
         &format!("/cluster/projects/{second}/members/{person}"),
         serde_json::Value::Null,
@@ -320,26 +324,182 @@ async fn a_login_stays_while_anything_still_gives_access() {
     assert_eq!(asked(&w.commands(&mut daemon, w.here).await), ended());
 }
 
-/// A suspended project shows its members nothing until it is active again.
+/// A project that is stopped, or on a machine that is away, still leads
+/// there. So does one that the daemon left out of its list a moment ago, as
+/// one that could not read its registry does.
 #[tokio::test]
-async fn a_suspended_project_clears_the_view_and_keeps_the_login() {
+async fn a_project_leads_to_the_machine_while_it_is_there() {
     let w = world().await;
     let mut daemon = w.daemon_here().await;
     let person = w.person("person").await;
     w.share_project(w.project, person).await;
-    daemon.report(logins(person, w.owner)).await;
+    // The sign-in is left out: it does not last for the hours of this test.
+    let login = || vec![signed_in(THEIRS, Some(person))];
+    // Listed, and not running.
+    daemon.report(login()).await;
     w.handled(&mut daemon, w.here, HERE).await;
-    let (mut viewer, _) = w.viewer(person).await;
-    assert_eq!(views(&viewer.attach(w.project).await, w.here).len(), 1);
-    w.http(
-        &w.token(w.owner),
-        Method::PATCH,
-        &format!("/cluster/projects/{}/lifecycle", w.project),
-        serde_json::json!({ "status": "suspended" }),
-    )
-    .await;
-    assert_eq!(views(&viewer.so_far().await, w.here), vec![no_view()]);
-    assert_eq!(w.commands(&mut daemon, w.here).await, vec![]);
+    access_changed(&w.state, &[person]).await;
+    assert_eq!(w.commands(&mut daemon, w.here).await, vec![], "stopped");
+
+    // The machine is away, and comes back without any project.
+    w.disconnect(daemon, w.here).await;
+    access_changed(&w.state, &[person]).await;
+    let (daemon, _) = w.daemon_as(w.owner, w.here, HERE, &[], DAEMON).await;
+    w.state
+        .sessions
+        .let_codex_time_pass(&w.here, Duration::from_secs(3500));
+    let report = |daemon: Daemon| async {
+        let mut daemon = daemon;
+        daemon.report(login()).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        let commands = w.commands(&mut daemon, w.here).await;
+        (daemon, commands)
+    };
+    let (mut daemon, commands) = report(daemon).await;
+    assert_eq!(commands, vec![], "left out for less than an hour");
+
+    // Listed again, and then gone for good.
+    for projects in [vec![listed(&w.project)], vec![]] {
+        daemon.send(&DaemonToServer::Heartbeat { projects }).await;
+    }
+    w.handled(&mut daemon, w.here, HERE).await;
+    let (daemon, commands) = report(daemon).await;
+    assert_eq!(commands, vec![], "left out just now");
+    let an_hour = Duration::from_secs(3600);
+    w.state.sessions.let_codex_time_pass(&w.here, an_hour);
+
+    // Except that one of its tabs belongs there, or that nobody can tell.
+    let session = w.project;
+    let folder = w.root.join("sessions").join(session.to_string());
+    std::fs::create_dir_all(folder.join("panes.json")).unwrap();
+    let (daemon, commands) = report(daemon).await;
+    assert_eq!(commands, vec![], "unreadable");
+    std::fs::remove_dir(folder.join("panes.json")).unwrap();
+    let save = |machine_id| {
+        let panes = vec![tabs::tab(1, machine_id, None)];
+        let storage = w.state.storage.clone();
+        async move { storage.save_pane_list(&session, &panes).await.unwrap() }
+    };
+    save(w.here).await;
+    let (daemon, commands) = report(daemon).await;
+    assert_eq!(commands, vec![], "a tab");
+    save(w.elsewhere).await;
+    let (_daemon, commands) = report(daemon).await;
+    let signed_out = vec![(None, sign_out(THEIRS))];
+    assert_eq!(asked(&commands), signed_out, "a tab of another machine");
+}
+
+/// Something that fails after the change was made does not keep the login.
+#[tokio::test]
+async fn logins_end_also_when_the_request_then_fails() {
+    for end in EVERY_END {
+        let w = world().await;
+        let mut daemon = w.daemon_here().await;
+        let _elsewhere = w.daemon_elsewhere().await;
+        let person = w.person("person").await;
+        let heir = w.person("heir").await;
+        end.grant(&w, "person", person).await;
+        w.share_project(w.project, heir).await;
+        report_logins(&w, &mut daemon, person).await;
+        sqlx::query("ALTER TABLE autonomous_workers RENAME TO moved_away")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let (status, _) = end.ask(&w, person, heir).await;
+        assert!(status.is_server_error(), "{end:?}: {status}");
+        assert_eq!(
+            asked(&w.commands(&mut daemon, w.here).await),
+            ended(),
+            "{end:?}"
+        );
+    }
+}
+
+/// Adding a member who is one already can take a machine away from them.
+#[tokio::test]
+async fn adding_a_member_again_ends_what_that_takes_away() {
+    for fails in [false, true] {
+        let w = world().await;
+        let mut daemon = w.daemon_here().await;
+        let _elsewhere = w.daemon_elsewhere().await;
+        let person = w.person("person").await;
+        w.join_cluster("person", &[w.here, w.elsewhere]).await;
+        report_logins(&w, &mut daemon, person).await;
+        if fails {
+            sqlx::query("ALTER TABLE autonomous_workers RENAME TO moved_away")
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+        let body = serde_json::json!({
+            "email": "person@apas.example",
+            "allowed_machine_ids": [w.elsewhere],
+        });
+        let (status, _) = w
+            .http_answer(&w.token(w.owner), Method::POST, "/cluster/members", body)
+            .await;
+        assert_eq!(status.is_server_error(), fails);
+        assert_eq!(asked(&w.commands(&mut daemon, w.here).await), ended());
+    }
+}
+
+/// The two answers that mean "nothing left" end the matter: nothing is logged
+/// as a refusal and nobody is asked again, whatever the machine reports. Any
+/// other refusal is asked again after ten minutes. A sign-out that is
+/// accepted again and again is recorded once.
+#[tokio::test]
+async fn a_machine_with_nothing_left_to_end_is_not_asked_again() {
+    let daemons = include_str!("../../../../client-cli/src/codex_instances/service.rs");
+    for text in [ALREADY_SIGNED_OUT, NO_SIGN_IN] {
+        assert!(daemons.contains(&format!("\"{text}\"")), "{text}");
+    }
+    let accepted = Receipt {
+        accepted: true,
+        reason: None,
+        instance_id: None,
+    };
+    for (sign_out_answer, cancel_answer, again) in [
+        (refused(ALREADY_SIGNED_OUT), refused(NO_SIGN_IN), false),
+        (refused(NO_SIGN_IN), refused(ALREADY_SIGNED_OUT), true),
+        (accepted.clone(), accepted, true),
+    ] {
+        let w = world().await;
+        let mut daemon = w.daemon_here().await;
+        let person = w.person("person").await;
+        w.join_cluster("person", &[w.here]).await;
+        report_logins(&w, &mut daemon, person).await;
+        End::ClusterMembershipRevoked
+            .happen(&w, person, person)
+            .await;
+        let mut commands = w.commands(&mut daemon, w.here).await;
+        for round in 1..=3 {
+            assert_eq!(asked(&commands), ended(), "round {round}");
+            for (command, answer) in commands.iter().zip([&sign_out_answer, &cancel_answer]) {
+                daemon.answer(&command.request_id, answer.clone()).await;
+            }
+            // Before the ten minutes are over, and after.
+            daemon.report(logins(person, w.owner)).await;
+            w.handled(&mut daemon, w.here, HERE).await;
+            assert_eq!(w.commands(&mut daemon, w.here).await, vec![]);
+            w.state
+                .sessions
+                .let_codex_time_pass(&w.here, Duration::from_secs(600));
+            daemon.report(logins(person, w.owner)).await;
+            w.handled(&mut daemon, w.here, HERE).await;
+            commands = w.commands(&mut daemon, w.here).await;
+            assert_eq!(!commands.is_empty(), again, "round {round}");
+            if !again {
+                break;
+            }
+        }
+        let recorded = w
+            .audit_rows()
+            .await
+            .iter()
+            .filter(|row| row.1 == "codex_instance_signed_out")
+            .count();
+        assert_eq!(recorded, usize::from(sign_out_answer.accepted));
+    }
 }
 
 /// Neither where access changes nor at a report does a failed read sign
@@ -350,8 +510,7 @@ async fn a_database_error_ends_nothing() {
     let mut daemon = w.daemon_here().await;
     let person = w.person("person").await;
     w.join_cluster("person", &[w.here]).await;
-    daemon.report(logins(person, w.owner)).await;
-    w.handled(&mut daemon, w.here, HERE).await;
+    report_logins(&w, &mut daemon, person).await;
     let (mut viewer, _) = w.viewer(person).await;
     let rename = |from: &'static str, to: &'static str| {
         let pool = w.pool.clone();
@@ -394,6 +553,7 @@ async fn a_sign_in_that_completes_after_access_ended_is_signed_out() {
     let mut daemon = w.daemon_here().await;
     let person = w.person("person").await;
     w.join_cluster("person", &[w.here]).await;
+    w.start_sign_in(&mut daemon, w.here, person, THEIRS).await;
     daemon.report(vec![signing_in(THEIRS, person, LINK)]).await;
     w.handled(&mut daemon, w.here, HERE).await;
     End::ClusterMembershipRevoked
@@ -461,7 +621,8 @@ async fn the_audit_history_has_every_change_and_nothing_private() {
         signed_in(OWNERS, Some(w.owner)),
     ];
     daemon.report(completed.clone()).await;
-    // The same login in another report is no new sign-in.
+    // The same login in another report is no new sign-in, nor is the
+    // owner's, which was missing from the report before.
     daemon.report(completed).await;
     w.handled(&mut daemon, w.here, HERE).await;
     owner.ask(w.here, None, "sign-out", sign_out(OWNERS)).await;
@@ -504,10 +665,7 @@ async fn the_audit_history_has_every_change_and_nothing_private() {
                 THEIRS,
                 serde_json::json!({ "notice": CODEX_SIGN_IN_NOTICE_VERSION })
             ),
-            // The owner's login was missing from the report before, as it is
-            // while a daemon signs it out and in; it is recorded again.
             row(&member_id, "signed_in", THEIRS, none.clone()),
-            row(&owner_id, "signed_in", OWNERS, none.clone()),
             row(&owner_id, "signed_out", OWNERS, none.clone()),
             row(&owner_id, "deleted", OWNERS, none),
             row(
@@ -526,7 +684,7 @@ async fn the_audit_history_has_every_change_and_nothing_private() {
     .fetch_one(&w.pool)
     .await
     .unwrap();
-    assert_eq!(cluster, 8);
+    assert_eq!(cluster, 7);
 
     // Nothing private anywhere in the database, whatever the table.
     drop(owner);
