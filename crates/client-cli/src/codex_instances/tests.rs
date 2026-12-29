@@ -896,10 +896,16 @@ async fn a_sign_out_waits_for_the_tabs_and_then_removes_the_login() {
         (!lab.service.has_processes()).then_some(())
     })
     .await;
-    assert_eq!(
-        lab.sign_out(&id).await,
-        Err("This Codex login is already signed out.".into())
-    );
+    // The server may also ask again by itself.
+    let calls = lab.codex.calls().len();
+    for requested_by in [Some(lab.person), None] {
+        assert_eq!(
+            lab.ask_as(requested_by, sign_out(&id)).await,
+            Err("This Codex login is already signed out.".into())
+        );
+    }
+    assert_eq!(lab.codex.calls().len(), calls);
+    assert_eq!(lab.report(&id).failure, None);
     lab.finish().await;
 }
 
@@ -1296,9 +1302,19 @@ async fn a_replaced_daemon_leaves_no_codex_to_nobody() {
     let ended = lab.service.end_processes();
     assert!(!lab.service.has_processes());
     lab.codex.assert_nothing_runs().await;
+    lab.until_sign_in_ended(&id).await;
+    // Another thread may ask for a sign-in before the `exec`. Its Codex would
+    // be the one that is left behind.
+    let calls = lab.codex.calls().len();
+    lab.start_sign_in(&id).await;
+    let report = lab.until_sign_in_ended(&id).await;
+    assert_eq!(
+        report.failure.unwrap().message,
+        "Codex on zoo-005 ended before the sign-in was finished. Try again."
+    );
+    assert_eq!(lab.codex.calls().len(), calls, "nothing was started");
     // The `exec` failed, so the daemon goes on.
     drop(ended);
-    lab.until_sign_in_ended(&id).await;
     lab.codex.set_mode("ok");
     lab.codex.approve();
     lab.start_sign_in(&id).await;
@@ -1364,6 +1380,24 @@ async fn a_server_is_told_after_each_registration_and_change() {
     });
     assert!(soon(&mut link).await.is_none());
     assert_eq!(lab.service.report().instances.len(), 1);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn an_unchanged_report_is_repeated_so_that_the_server_can_ask_again() {
+    let lab = Lab::new("ok");
+    lab.add().await;
+    let mut link = Link::new(lab.service.clone());
+    link.repeated_after = Duration::from_millis(1500);
+    assert!(link.report().is_none(), "not registered yet");
+    link.registered(&negotiated());
+    assert_eq!(names(link.report()), [NAME]);
+    let told = Instant::now();
+    assert!(link.report().is_none(), "it was told that");
+    for times in 1..=2 {
+        assert_eq!(names(Some(link.next().await)), [NAME]);
+        assert!(told.elapsed() >= Duration::from_millis(1500) * times);
+    }
     lab.finish().await;
 }
 

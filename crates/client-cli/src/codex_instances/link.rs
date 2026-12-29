@@ -12,6 +12,12 @@ use super::Service;
 /// moment.
 const BETWEEN_REPORTS: Duration = Duration::from_secs(1);
 
+/// An unchanged report is sent again after this long. The server ends the
+/// login of a person who lost access when it receives a report, and leaves one
+/// that could not be ended alone for ten minutes. Without another report it
+/// would not ask again.
+const REPEATED_AFTER: Duration = Duration::from_secs(11 * 60);
+
 /// Make one per connection. Answers to an earlier connection's requests end
 /// with it: its server has already answered for this machine.
 pub(crate) struct Link {
@@ -23,6 +29,8 @@ pub(crate) struct Link {
     /// What this server was told last.
     sent: Option<CodexMachineReport>,
     not_before: Instant,
+    repeat_at: Instant,
+    pub(super) repeated_after: Duration,
     receipts: mpsc::UnboundedReceiver<DaemonToServer>,
     answer_to: mpsc::UnboundedSender<DaemonToServer>,
 }
@@ -36,6 +44,8 @@ impl Link {
             negotiated: false,
             sent: None,
             not_before: Instant::now(),
+            repeat_at: Instant::now(),
+            repeated_after: REPEATED_AFTER,
             receipts,
             answer_to,
         }
@@ -56,6 +66,29 @@ impl Link {
         }
     }
 
+    /// The machine's report, if the server is due one. After a registration it
+    /// always is, also when there is no instance: until then the server knows
+    /// nothing and refuses every change.
+    pub fn report(&mut self) -> Option<DaemonToServer> {
+        if !self.negotiated {
+            return None;
+        }
+        // Before the report is made, so that no later change is taken for part
+        // of it.
+        self.changes.mark_unchanged();
+        let report = self.service.report();
+        let now = Instant::now();
+        if self.sent.as_ref() == Some(&report) && now < self.repeat_at {
+            return None;
+        }
+        self.sent = Some(report.clone());
+        self.not_before = now + BETWEEN_REPORTS;
+        self.repeat_at = now + self.repeated_after;
+        Some(DaemonToServer::CodexInstances {
+            report: Box::new(report),
+        })
+    }
+
     /// The next message for the server. Waits for ever when there is none.
     /// Dropping the future loses nothing.
     pub async fn next(&mut self) -> DaemonToServer {
@@ -63,22 +96,15 @@ impl Link {
             return std::future::pending().await;
         }
         loop {
+            let first = self.sent.is_none();
             tokio::select! {
                 biased;
                 Some(receipt) = self.receipts.recv() => return receipt,
-                () = due(&mut self.changes, self.sent.is_none(), self.not_before) => {
-                    // Before the report is made, so that no later change is
-                    // taken for part of it.
-                    self.changes.mark_unchanged();
-                    let report = self.service.report();
-                    if self.sent.as_ref() != Some(&report) {
-                        self.sent = Some(report.clone());
-                        self.not_before = Instant::now() + BETWEEN_REPORTS;
-                        return DaemonToServer::CodexInstances {
-                            report: Box::new(report),
-                        };
-                    }
-                }
+                () = due(&mut self.changes, first, self.not_before) => {}
+                () = tokio::time::sleep_until(self.repeat_at), if !first => {}
+            }
+            if let Some(report) = self.report() {
+                return report;
             }
         }
     }

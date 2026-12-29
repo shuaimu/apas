@@ -2556,6 +2556,13 @@ async fn run_connection(
             _ => {}
         }
     };
+    // First of all: until it has this, the server refuses every change to the
+    // machine's Codex instances, and asking for limits below can take a minute.
+    if let Some(report) = codex_instances.as_mut().and_then(|link| link.report()) {
+        ws_sender
+            .send(Message::Text(serde_json::to_string(&report)?.into()))
+            .await?;
+    }
     let mut jobs = job_owner.and_then(|owner| {
         match crate::jobs::DaemonJobs::start(state.machine_info.machine_id, owner) {
             Ok(jobs) => Some(jobs),
@@ -4836,6 +4843,76 @@ mod instance_tests {
         assert!(ended.is_none(), "{ended:?}");
         service.stop().await;
         codex.assert_nothing_runs().await;
+    }
+
+    /// Until it has a report, the server refuses every change on the machine,
+    /// so one that has no instance yet has to say so to get its first.
+    #[tokio::test]
+    async fn a_daemon_without_codex_instances_says_so_after_every_registration() {
+        let codex = crate::codex_instances::testing::StandIn::new("ok");
+        let capabilities = [shared::CODEX_INSTANCES_CAPABILITY];
+        let mut h = harness(ClaimMode::Instances, Ending::WhenStopped);
+        // The second connection is a reconnect, or a server that was
+        // restarted. Before the third the daemon was restarted too.
+        for connected in 1..=3 {
+            if connected != 2 {
+                h.state.codex_instances = Some(codex.service());
+            }
+            let ended = connection(&mut h, |mut server| async move {
+                server.registered(&capabilities).await;
+                assert!(server.codex_report().await.is_empty());
+                // Nothing that takes time, such as asking for limits, comes
+                // between.
+                assert!(matches!(
+                    &server.1[..],
+                    [
+                        DaemonToServer::Register { .. },
+                        DaemonToServer::CodexInstances { .. }
+                    ]
+                ));
+                // The server answers a registration again on this connection.
+                server.registered(&capabilities).await;
+                assert!(server.codex_report().await.is_empty());
+                server.loop_answers().await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                server.loop_answers().await;
+                let reports = server
+                    .1
+                    .iter()
+                    .filter(|message| matches!(message, DaemonToServer::CodexInstances { .. }));
+                assert_eq!(reports.count(), 2, "one for each registration");
+                if connected < 3 {
+                    return;
+                }
+                let add = shared::CodexInstanceAction::Add {
+                    name: "First".into(),
+                };
+                server.change_codex("add", add).await;
+                let instance_id = server.receipt("add").await.unwrap();
+                assert_eq!(server.codex_report().await, ["First"]);
+                // The server may ask for a sign-out more than once.
+                for asked in [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()] {
+                    let sign_out = shared::CodexInstanceAction::SignOut {
+                        instance_id: instance_id.clone(),
+                    };
+                    server.change_codex(&asked, sign_out).await;
+                    let answer = server.next(|message| match message {
+                        DaemonToServer::CodexInstanceReceipt {
+                            request_id,
+                            accepted,
+                            reason,
+                            ..
+                        } if *request_id == asked => Some((*accepted, reason.clone())),
+                        _ => None,
+                    });
+                    let refusal = "This Codex login is already signed out.".to_string();
+                    assert_eq!(answer.await, (false, Some(refusal)));
+                }
+            })
+            .await;
+            assert!(ended.is_none(), "{ended:?}");
+        }
+        assert!(codex.calls().is_empty(), "Codex was never needed");
     }
 
     /// A server that does not echo the capability could not read a report.
