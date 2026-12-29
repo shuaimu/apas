@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub mod autopilot;
 pub mod autopilot_prompts;
 pub(crate) mod codex_instances;
+pub(crate) mod codex_people;
 pub mod instances;
 pub(crate) mod load;
 mod local_projects;
@@ -1751,7 +1752,8 @@ impl SessionManager {
         let mut projects = projects;
         projects.iter_mut().for_each(Self::clear_open_state_fields);
         affected.extend(projects.iter().map(|project| project.project_id.clone()));
-        self.machine_projects.insert(machine_id, projects);
+        let before = self.machine_projects.insert(machine_id, projects);
+        self.codex_projects_listed(&machine_id, before.as_deref());
         affected.sort();
         affected.dedup();
         for project_id in &affected {
@@ -1855,7 +1857,8 @@ impl SessionManager {
                 })
                 .map(|listed| listed.project_id.clone()),
         );
-        self.machine_projects.insert(*machine_id, projects);
+        let before = self.machine_projects.insert(*machine_id, projects);
+        self.codex_projects_listed(machine_id, before.as_deref());
         if let Some(mut machine) = self.machine_infos.get_mut(machine_id) {
             machine.last_seen = Some(chrono::Utc::now().to_rfc3339());
         }

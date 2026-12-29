@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 
 mod access_ends;
+mod people;
 mod rules;
 mod tabs;
 mod views;
@@ -318,6 +319,16 @@ impl Drop for World {
     }
 }
 
+async fn serve(state: &AppState) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::routes::create_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (address, server)
+}
+
 async fn world() -> World {
     let root = std::env::temp_dir().join(format!("apas-codex-instances-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -331,12 +342,7 @@ async fn world() -> World {
         .await
         .unwrap();
     let state = AppState::new(db, config);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = crate::routes::create_router(state.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
+    let (address, server) = serve(&state).await;
     let pool = SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
@@ -357,6 +363,13 @@ async fn world() -> World {
 }
 
 impl World {
+    /// A new server process on the same database. Every peer connects again.
+    async fn restart(&mut self) {
+        self.server.abort();
+        self.state = AppState::new(self.state.db.clone(), self.state.config.clone());
+        (self.address, self.server) = serve(&self.state).await;
+    }
+
     async fn person(&self, name: &str) -> Uuid {
         let id = Uuid::new_v4();
         self.state
@@ -439,6 +452,18 @@ impl World {
 
     /// A change made over HTTP, which must succeed.
     async fn http(&self, token: &str, method: Method, path: &str, body: serde_json::Value) {
+        let (status, text) = self.http_answer(token, method, path, body).await;
+        assert!(status.is_success(), "{path}: {status} {text}");
+        assert!(!text.contains("\"success\":false"), "{path}: {text}");
+    }
+
+    async fn http_answer(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (reqwest::StatusCode, String) {
         let response = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -449,10 +474,7 @@ impl World {
             .send()
             .await
             .unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap();
-        assert!(status.is_success(), "{path}: {status} {text}");
-        assert!(!text.contains("\"success\":false"), "{path}: {text}");
+        (response.status(), response.text().await.unwrap())
     }
 
     /// Add `person` to the owner's cluster, for `machines` only.
@@ -614,6 +636,31 @@ impl World {
             })
             .expect("the viewer is authenticated");
         (viewer, frames, negotiated)
+    }
+
+    /// `person` asks to sign in to `id`, which was allowed, and the machine
+    /// starts it.
+    async fn start_sign_in(&self, daemon: &mut Daemon, machine: Uuid, person: Uuid, id: &str) {
+        let sessions = &self.state.sessions;
+        let requester = CodexRequester {
+            connection_id: Uuid::new_v4(),
+            user_id: person,
+            request_id: "start-sign-in".to_string(),
+        };
+        sessions
+            .send_codex_command(
+                machine,
+                sessions.daemon_owner(&machine).unwrap(),
+                CodexRequestOrigin::Person(requester),
+                sign_in(id),
+            )
+            .expect("the request goes out");
+        let command = daemon.command().await;
+        assert_eq!(
+            (command.requested_by, &command.action),
+            (Some(person), &sign_in(id))
+        );
+        daemon.accept(&command).await;
     }
 
     /// The connections of `user`.

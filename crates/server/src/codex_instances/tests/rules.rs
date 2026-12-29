@@ -214,6 +214,14 @@ async fn every_cell_of_the_permission_table_for_every_kind_of_person() {
         } else {
             (&mut elsewhere, ELSEWHERE)
         };
+        for (person, id) in [
+            (case.person, MINE),
+            (somebody_else, THEIRS),
+            (case.person, I_AM_SIGNING_IN),
+            (somebody_else, THEY_ARE_SIGNING_IN),
+        ] {
+            w.start_sign_in(daemon, case.machine, person, id).await;
+        }
         daemon.report(every_kind(case.person, somebody_else)).await;
         w.handled(daemon, case.machine, host).await;
         // The logins of a person without access are ended; that is
