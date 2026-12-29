@@ -1,0 +1,546 @@
+//! A private `codex app-server` over stdio, for signing an instance in and out
+//! (Decision 7 of the design).
+//!
+//! **This is the only file that knows Codex's message names.** They were taken
+//! from the types that Codex 0.179.0 generates (`codex app-server
+//! generate-ts`), all from the stable schema. Codex sends one JSON message per
+//! line, JSON-RPC without the version field.
+//!
+//! No text from Codex is logged. An answer can hold a one-time code, and an
+//! error can quote one.
+
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use shared::{CodexAccountLabel, CODEX_VERIFICATION_URL_PREFIX};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use super::CodexInstancePaths;
+
+/// Codex's text shown to the person is cut to this many characters.
+const TEXT_MAX_CHARS: usize = 200;
+
+/// What the environment of a process on an instance has. A token in the
+/// daemon's own environment would replace the instance's login; Codex counts an
+/// empty value as unset.
+fn instance_env(paths: &CodexInstancePaths) -> [(&'static str, &OsStr); 4] {
+    [
+        ("CODEX_HOME", paths.home.as_os_str()),
+        ("CODEX_SQLITE_HOME", paths.sqlite.as_os_str()),
+        ("CODEX_ACCESS_TOKEN", OsStr::new("")),
+        ("CODEX_API_KEY", OsStr::new("")),
+    ]
+}
+
+/// The program a Codex tab would run on this machine: the configured one, or
+/// its verified host-local copy. Blocking.
+pub(super) fn installed_program() -> Option<PathBuf> {
+    let config = crate::config::Config::load().unwrap_or_default();
+    let configured = config.local.codex_path.as_str();
+    let source = if configured.contains('/') {
+        PathBuf::from(configured)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(configured))
+            .find(|path| crate::omp_install::is_executable_file(path))?
+    };
+    if !crate::omp_install::is_executable_file(&source) {
+        return None;
+    }
+    Some(
+        crate::provider_local::cache_provider_binary("codex", &source).unwrap_or_else(|error| {
+            tracing::warn!(%error, "host-local Codex binary unavailable; using the configured one");
+            source
+        }),
+    )
+}
+
+/// Why Codex did not do what it was asked.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CodexError {
+    /// There is no program to run, or it does not start.
+    NoProgram,
+    /// It does not know the request.
+    TooOld,
+    /// It did not answer in time.
+    NoAnswer,
+    /// It ended, or was ended.
+    Ended,
+    /// Its link is not on OpenAI's sign-in host.
+    ForeignLink,
+    /// Its own words, cut and without control characters. For the person who
+    /// asked, never for a log.
+    Refused(String),
+}
+
+impl CodexError {
+    /// For a log line.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NoProgram => "no_program",
+            Self::TooOld => "too_old",
+            Self::NoAnswer => "no_answer",
+            Self::Ended => "ended",
+            Self::ForeignLink => "foreign_link",
+            Self::Refused(_) => "refused",
+        }
+    }
+}
+
+/// The Codex processes this module has running, by process group.
+///
+/// Every start and every kill goes through here. A group is on the list from
+/// its start until just before its leader is reaped, so a group id is never
+/// signalled after the system could have given it to someone else.
+#[derive(Default)]
+pub(super) struct Processes(Mutex<Groups>);
+
+#[derive(Default)]
+struct Groups {
+    running: HashSet<i32>,
+    /// While this is not zero nothing starts.
+    holds: usize,
+}
+
+/// Nothing starts while this exists.
+pub(super) struct Hold(Arc<Processes>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.groups().holds -= 1;
+    }
+}
+
+impl Processes {
+    fn groups(&self) -> MutexGuard<'_, Groups> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn start(self: &Arc<Self>, command: &mut Command) -> Result<(Child, Group), CodexError> {
+        // Started under the lock, so that `end_all` cannot miss one.
+        let mut groups = self.groups();
+        if groups.holds > 0 {
+            return Err(CodexError::Ended);
+        }
+        let mut attempt = 0;
+        let child = loop {
+            match command.process_group(0).kill_on_drop(true).spawn() {
+                Ok(child) => break child,
+                // A program that was just installed can be "busy" for a moment,
+                // while another thread's fork still holds it open.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    tracing::warn!(kind = %error.kind(), "could not start Codex");
+                    return Err(CodexError::NoProgram);
+                }
+            }
+        };
+        let pid = child.id().ok_or(CodexError::Ended)? as i32;
+        groups.running.insert(pid);
+        Ok((
+            child,
+            Group {
+                processes: self.clone(),
+                pid,
+            },
+        ))
+    }
+
+    fn end(&self, pid: i32) {
+        let mut groups = self.groups();
+        if groups.running.remove(&pid) {
+            kill_group(pid);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups().running.is_empty()
+    }
+
+    /// Let nothing start until the hold is dropped.
+    pub fn hold(self: &Arc<Self>) -> Hold {
+        self.groups().holds += 1;
+        Hold(self.clone())
+    }
+
+    /// End every process now, without waiting for it to finish what it does.
+    /// Take a [`Hold`] first.
+    pub fn end_all(&self) {
+        let ended: Vec<i32> = self.groups().running.drain().collect();
+        for pid in &ended {
+            kill_group(*pid);
+        }
+        // Reap them here: after an `exec` nobody else would.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for pid in ended {
+            let mut status = 0;
+            // SAFETY: a child of this process; one that is reaped already
+            // answers with an error.
+            while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn kill_group(pid: i32) {
+    // SAFETY: signals only the group this module started.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+}
+
+/// One process group. Dropping it ends the whole group, so a task that is
+/// cancelled at any point leaves nothing behind.
+struct Group {
+    processes: Arc<Processes>,
+    pid: i32,
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.processes.end(self.pid);
+    }
+}
+
+/// Whether the child has exited, without reaping it: until then its id, and so
+/// its group's, belongs to it.
+fn has_exited(pid: i32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: a zeroed siginfo_t is valid, and stays zeroed when the child is
+    // still running.
+    let (answer, info) = unsafe {
+        let answer = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        (answer, info.assume_init())
+    };
+    answer != 0 || info.si_signo != 0
+}
+
+/// Wait up to `limit` for the process to end by itself, then end its group and
+/// reap it.
+async fn finish(mut child: Child, group: Group, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !has_exited(group.pid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Also after an orderly end: what it started may still run.
+    drop(group);
+    let _ = child.wait().await;
+}
+
+/// What a sign-in shows to the person who asked for it. No `Debug`.
+pub(super) struct DeviceSignIn {
+    pub login_id: String,
+    pub verification_url: String,
+    pub user_code: String,
+}
+
+pub(super) struct AppServer {
+    // Declared first so that it is dropped first: the group is ended while its
+    // leader is not reaped yet.
+    group: Group,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+    finished: VecDeque<Value>,
+}
+
+impl AppServer {
+    /// Start Codex on an instance and introduce ourselves. The caller limits
+    /// the time; dropping the future ends the process.
+    pub async fn start(
+        processes: &Arc<Processes>,
+        program: &Path,
+        paths: &CodexInstancePaths,
+    ) -> Result<Self, CodexError> {
+        let mut command = Command::new(program);
+        command
+            .arg("app-server")
+            .envs(instance_env(paths))
+            // Not the daemon's directory, which may have a project's settings.
+            .current_dir(&paths.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, group) = processes.start(&mut command)?;
+        let stdin = child.stdin.take().ok_or(CodexError::Ended)?;
+        let stdout = child.stdout.take().ok_or(CodexError::Ended)?;
+        let mut server = Self {
+            group,
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            next_id: 1,
+            finished: VecDeque::new(),
+        };
+        // The name only labels this private process.
+        server
+            .call(
+                "initialize",
+                Some(json!({
+                    "clientInfo": {
+                        "name": "apas",
+                        "title": "APAS",
+                        "version": env!("APAS_VERSION"),
+                    }
+                })),
+            )
+            .await?;
+        server.send(&json!({"method": "initialized"})).await?;
+        Ok(server)
+    }
+
+    /// Ask for a one-time code.
+    pub async fn start_sign_in(&mut self) -> Result<DeviceSignIn, CodexError> {
+        let answer = self
+            .call(
+                "account/login/start",
+                Some(json!({"type": "chatgptDeviceCode"})),
+            )
+            .await?;
+        let text = |key: &str| answer.get(key).and_then(Value::as_str).map(str::to_string);
+        let (Some(login_id), Some(verification_url), Some(user_code)) =
+            (text("loginId"), text("verificationUrl"), text("userCode"))
+        else {
+            return Err(CodexError::TooOld);
+        };
+        // Whatever Codex or something in its place says, the person is sent
+        // to OpenAI and nowhere else.
+        let shown_as_it_is =
+            |text: &str| text.len() <= 500 && text.bytes().all(|byte| byte.is_ascii_graphic());
+        if !verification_url.starts_with(CODEX_VERIFICATION_URL_PREFIX)
+            || !shown_as_it_is(&verification_url)
+            || !shown_as_it_is(&user_code)
+        {
+            return Err(CodexError::ForeignLink);
+        }
+        Ok(DeviceSignIn {
+            login_id,
+            verification_url,
+            user_code,
+        })
+    }
+
+    /// Wait for the sign-in to end. It has no time limit of its own. Dropping
+    /// the future loses nothing.
+    pub async fn sign_in_finished(&mut self, login_id: &str) -> Result<(), CodexError> {
+        loop {
+            while let Some(end) = self.finished.pop_front() {
+                let other = end
+                    .get("loginId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id != login_id);
+                if other {
+                    continue;
+                }
+                if end.get("success").and_then(Value::as_bool) == Some(true) {
+                    return Ok(());
+                }
+                let reason = end.get("error").and_then(Value::as_str).unwrap_or_default();
+                return Err(CodexError::Refused(clean(reason)));
+            }
+            let message = self.receive().await?;
+            self.note(message);
+        }
+    }
+
+    pub async fn cancel_sign_in(&mut self, login_id: &str) -> Result<(), CodexError> {
+        self.call("account/login/cancel", Some(json!({"loginId": login_id})))
+            .await
+            .map(drop)
+    }
+
+    /// The ChatGPT account of the stored login. `None` for another kind of
+    /// login, such as an API key.
+    pub async fn account(&mut self) -> Result<Option<CodexAccountLabel>, CodexError> {
+        let answer = self
+            .call("account/read", Some(json!({"refreshToken": false})))
+            .await?;
+        let account = &answer["account"];
+        if account.get("type").and_then(Value::as_str) != Some("chatgpt") {
+            return Ok(None);
+        }
+        let text = |key: &str| {
+            account
+                .get(key)
+                .and_then(Value::as_str)
+                .map(clean)
+                .filter(|text| !text.is_empty())
+        };
+        Ok(Some(CodexAccountLabel {
+            email: text("email"),
+            plan: text("planType").filter(|plan| plan != "unknown"),
+        }))
+    }
+
+    /// Remove the stored login. Codex also asks OpenAI to revoke its tokens,
+    /// and does not say when that fails.
+    pub async fn log_out(&mut self) -> Result<(), CodexError> {
+        self.call("account/logout", None).await.map(drop)
+    }
+
+    /// Close its input, which ends it, and end what is left after `limit`.
+    pub async fn close(self, limit: Duration) {
+        let Self {
+            group,
+            child,
+            stdin,
+            stdout,
+            ..
+        } = self;
+        drop(stdin);
+        drop(stdout);
+        finish(child, group, limit).await;
+    }
+
+    async fn send(&mut self, message: &Value) -> Result<(), CodexError> {
+        let mut line = message.to_string();
+        line.push('\n');
+        let sent = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        };
+        sent.await.map_err(|_| CodexError::Ended)
+    }
+
+    async fn receive(&mut self) -> Result<Value, CodexError> {
+        loop {
+            match self.stdout.next_line().await {
+                Ok(Some(line)) => {
+                    // Anything else on the output is not a message.
+                    if let Ok(message @ Value::Object(_)) = serde_json::from_str(&line) {
+                        return Ok(message);
+                    }
+                }
+                Ok(None) | Err(_) => return Err(CodexError::Ended),
+            }
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Option<Value>) -> Result<Value, CodexError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request = json!({"id": id, "method": method});
+        if let Some(params) = params {
+            request["params"] = params;
+        }
+        self.send(&request).await?;
+        loop {
+            let mut message = self.receive().await?;
+            if message.get("method").is_some() {
+                self.note(message);
+            } else if message.get("id").and_then(Value::as_u64) == Some(id) {
+                return match message.get("error") {
+                    Some(error) => Err(refusal(error)),
+                    None => Ok(message["result"].take()),
+                };
+            }
+        }
+    }
+
+    /// Keep the end of a sign-in, which can overtake an answer. Nothing else
+    /// that Codex reports by itself matters here.
+    fn note(&mut self, mut message: Value) {
+        if message["method"] == "account/login/completed" {
+            self.finished.push_back(message["params"].take());
+        }
+    }
+}
+
+/// Codex answers a request it does not know with "method not found", or with
+/// the parser's complaint about an unknown variant.
+fn refusal(error: &Value) -> CodexError {
+    let text = error.get("message").and_then(Value::as_str).unwrap_or("");
+    if error.get("code").and_then(Value::as_i64) == Some(-32601) || text.contains("unknown variant")
+    {
+        return CodexError::TooOld;
+    }
+    CodexError::Refused(clean(text))
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(TEXT_MAX_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Whether someone turned Codex's background server on in this home, or it
+/// left its socket behind.
+pub(super) fn has_background_server(home: &Path) -> bool {
+    std::fs::symlink_metadata(home.join("app-server-control/app-server-control.sock")).is_ok()
+}
+
+/// End the background server of this home. It holds the login in memory and
+/// could write it back after a sign-out.
+pub(super) async fn stop_background_server(
+    processes: &Arc<Processes>,
+    program: &Path,
+    paths: &CodexInstancePaths,
+    limit: Duration,
+) -> Result<(), CodexError> {
+    let mut command = Command::new(program);
+    command
+        .args(["app-server", "daemon", "stop"])
+        .envs(instance_env(paths))
+        .current_dir(&paths.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (child, group) = processes.start(&mut command)?;
+    finish(child, group, limit).await;
+    if has_background_server(&paths.home) {
+        return Err(CodexError::NoAnswer);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_from_codex_is_cut_and_has_no_control_characters() {
+        assert_eq!(
+            clean(" denied\u{1b}[31m\r\nby policy\u{7} "),
+            "denied[31mby policy"
+        );
+        assert_eq!(clean(&"é".repeat(500)).chars().count(), 200);
+    }
+
+    #[test]
+    fn an_unknown_request_means_codex_is_too_old() {
+        for error in [
+            json!({"code": -32601, "message": "Method not found"}),
+            json!({"code": -32600, "message": "Invalid request: unknown variant `account/login/start`, expected one of `initialize`"}),
+            json!({"code": -32600, "message": "Invalid request: unknown variant `chatgptDeviceCode`"}),
+        ] {
+            assert!(refusal(&error) == CodexError::TooOld, "{error}");
+        }
+        assert!(
+            refusal(&json!({"code": -32600, "message": "ChatGPT login is disabled."}))
+                == CodexError::Refused("ChatGPT login is disabled.".into())
+        );
+    }
+}

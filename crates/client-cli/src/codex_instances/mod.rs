@@ -7,17 +7,31 @@
 //! The wire contract is `shared::codex_instances`; the design record is
 //! `openspec/changes/add-named-codex-instances/` (Decision 7).
 //!
-//! **This is the skeleton of the contract.** No instance exists yet: every
-//! launch on one is refused, and nothing here reads or writes a file.
+//! - `storage` keeps the list and the directories.
+//! - `app_server` talks to Codex. No other file knows its messages.
+//! - `service` holds the state and does what the server asks for.
+//! - `link` is one connection's reports and answers.
+//!
+//! **Nothing here logs a name, an email, a code, a link or Codex's own text.**
+//! Log lines carry instance ids.
 
-// Nothing calls this module until tabs and the daemon do.
-#![allow(dead_code)]
+mod app_server;
+mod link;
+mod service;
+mod storage;
+#[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+pub(crate) use link::Link;
+pub(crate) use service::Service;
 
 /// The status of a tab whose instance is signed out. The tab stays, with its
 /// history, and resumes when its agent is rebooted after a new sign-in.
@@ -27,9 +41,6 @@ pub const SIGNED_OUT_STATUS: &str =
 /// The status of a tab whose instance is not on this machine: deleted, or
 /// never here. The tab can only be closed.
 pub const MISSING_STATUS: &str = "This tab's Codex instance no longer exists on this machine. Close this tab and open a new one.";
-
-/// How many events a slow project may fall behind before it misses one.
-const EVENT_CAPACITY: usize = 64;
 
 /// The directories a tab on an instance runs with, both canonical.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +56,15 @@ pub struct CodexInstancePaths {
 #[derive(Debug)]
 #[must_use = "dropping the lease counts the tab out while its process still runs"]
 pub struct TabLease {
-    _private: (),
+    service: Service,
+    instance_id: String,
+    lease: u64,
+}
+
+impl Drop for TabLease {
+    fn drop(&mut self) {
+        self.service.tab_ended(&self.instance_id, self.lease);
+    }
 }
 
 /// What a project's runtime is told about instances.
@@ -53,6 +72,9 @@ pub struct TabLease {
 pub enum InstanceEvent {
     /// The instance's login is going away. End its terminals on this machine
     /// and report them as exited with `status`, one of the two texts above.
+    ///
+    /// It is sent again every few seconds while a tab is still counted in, so
+    /// that a tab whose start was under way at the first one is ended too.
     Ended {
         instance_id: String,
         status: &'static str,
@@ -66,32 +88,61 @@ pub enum InstanceEvent {
 /// The error is the tab's status, [`SIGNED_OUT_STATUS`] or [`MISSING_STATUS`].
 /// The tab then does not start, and never falls back to the Default login.
 pub fn begin_launch(
-    _instance_id: &str,
-    _project_id: Uuid,
-    _pane_id: u32,
+    instance_id: &str,
+    project_id: Uuid,
+    pane_id: u32,
 ) -> Result<(CodexInstancePaths, TabLease), String> {
-    Err(MISSING_STATUS.to_string())
+    service().begin_launch(instance_id, project_id, pane_id)
 }
 
 /// Where an instance of this machine keeps its files, signed in or not, for
 /// looking up conversations. `None` when it is not on this machine.
-pub fn paths(_instance_id: &str) -> Option<CodexInstancePaths> {
-    None
+pub fn paths(instance_id: &str) -> Option<CodexInstancePaths> {
+    service().paths(instance_id)
 }
 
 /// Whether the instance is on this machine and signed in.
-pub fn is_usable(_instance_id: &str) -> bool {
-    false
+pub fn is_usable(instance_id: &str) -> bool {
+    service().is_usable(instance_id)
 }
 
 /// Events from now on, so subscribe before the first launch. The sender lives as
 /// long as the process: a receiver is never closed. One that reports `Lagged`
 /// missed events and must ask [`is_usable`] about each of its tabs.
 pub fn subscribe() -> broadcast::Receiver<InstanceEvent> {
-    events().subscribe()
+    service().subscribe()
 }
 
-fn events() -> &'static broadcast::Sender<InstanceEvent> {
-    static EVENTS: OnceLock<broadcast::Sender<InstanceEvent>> = OnceLock::new();
-    EVENTS.get_or_init(|| broadcast::channel(EVENT_CAPACITY).0)
+/// Take charge of this machine's instances, as its daemon. Call it before any
+/// project starts, so that no tab finds an earlier daemon's leftovers.
+pub(crate) fn start() -> Service {
+    let service = service();
+    service.take_charge();
+    service.clone()
+}
+
+/// End every Codex process this module started, and let none start until the
+/// result is dropped. For the moment before an `exec`, which runs no
+/// destructor and would leave them to nobody.
+#[must_use]
+pub(crate) fn end_processes() -> impl Drop {
+    service().end_processes()
+}
+
+/// One per process. Until [`start`], and so in a project run on its own with
+/// `apas --headless`, it only reads what the daemon stored.
+fn service() -> &'static Service {
+    static SERVICE: OnceLock<Service> = OnceLock::new();
+    SERVICE.get_or_init(|| {
+        #[cfg(not(test))]
+        return Service::for_this_machine();
+        // Tests share one process and must not find this user's real
+        // instances. `testing` puts instances here.
+        #[cfg(test)]
+        return testing::empty_service();
+    })
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 /// Anthropic OAuth usage API endpoint
 const USAGE_API_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Codex/ChatGPT usage API endpoint
-const CODEX_USAGE_API_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub(crate) const CODEX_USAGE_API_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const USAGE_CACHE_FILE: &str = "usage_limits_cache.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -501,21 +501,13 @@ fn codex_auth_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".codex").join("auth.json"))
 }
 
-fn read_codex_auth() -> Result<(String, Option<String>)> {
-    let account_override = std::env::var("CODEX_ACCOUNT_ID")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    if let Some(token_override) = std::env::var("CODEX_ACCESS_TOKEN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        return Ok((token_override, account_override));
-    }
-
-    let path =
-        codex_auth_path().ok_or_else(|| anyhow::anyhow!("Codex auth file path not found"))?;
-
-    let contents = std::fs::read_to_string(&path)
+/// The login in a Codex `auth.json`: its access token, and its account unless
+/// `account_override` names one.
+fn read_codex_auth_file(
+    path: &Path,
+    account_override: Option<String>,
+) -> Result<(String, Option<String>)> {
+    let contents = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read Codex auth file {}: {}", path.display(), e))?;
     let auth: CodexAuthFile = serde_json::from_str(&contents).map_err(|e| {
         anyhow::anyhow!("Failed to parse Codex auth file {}: {}", path.display(), e)
@@ -538,6 +530,22 @@ fn read_codex_auth() -> Result<(String, Option<String>)> {
         .or(auth.account_id);
 
     Ok((access_token, account_id))
+}
+
+fn read_codex_auth() -> Result<(String, Option<String>)> {
+    let account_override = std::env::var("CODEX_ACCOUNT_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    if let Some(token_override) = std::env::var("CODEX_ACCESS_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Ok((token_override, account_override));
+    }
+
+    let path =
+        codex_auth_path().ok_or_else(|| anyhow::anyhow!("Codex auth file path not found"))?;
+    read_codex_auth_file(&path, account_override)
 }
 
 fn unix_seconds_to_rfc3339(unix_seconds: i64) -> Option<String> {
@@ -589,9 +597,52 @@ pub async fn fetch_codex_usage_limits() -> Result<UsageLimits> {
 async fn fetch_codex_usage_limits_remote() -> Result<UsageLimits> {
     let (access_token, account_id) = read_codex_auth()?;
     let client = reqwest::Client::new();
+    request_codex_usage(&client, CODEX_USAGE_API_URL, access_token, account_id).await
+}
 
+/// The limits of one named Codex instance (`codex_instances`), from its own
+/// login file and nothing else: the `CODEX_*` variables describe the daemon's
+/// Default login. The cache is the instance's own too.
+///
+/// The error is a short word for a log line. The full one can quote the login
+/// file or what the server said about the account.
+pub(crate) async fn fetch_codex_instance_limits(
+    url: &str,
+    auth_file: &Path,
+) -> std::result::Result<UsageLimits, &'static str> {
+    let auth_file = auth_file.to_path_buf();
+    let (access_token, account_id) =
+        tokio::task::spawn_blocking(move || read_codex_auth_file(&auth_file, None))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("no usable login file")?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|_| "no HTTP client")?;
+    request_codex_usage(&client, url, access_token, account_id)
+        .await
+        .map_err(|_| "the usage request failed")
+}
+
+pub(crate) fn read_cached_codex_instance_limits(path: &Path) -> Option<UsageLimits> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Whether limits were fetched within `max_age`.
+pub(crate) fn fetched_within(limits: &UsageLimits, max_age: Duration) -> bool {
+    is_cache_fresh(limits, max_age)
+}
+
+async fn request_codex_usage(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: String,
+    account_id: Option<String>,
+) -> Result<UsageLimits> {
     let mut request = client
-        .get(CODEX_USAGE_API_URL)
+        .get(url)
         .bearer_auth(access_token)
         .header("User-Agent", "codex-cli");
 
