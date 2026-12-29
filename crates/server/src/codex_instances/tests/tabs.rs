@@ -534,3 +534,271 @@ async fn switching_a_tab_to_another_provider_clears_its_instance() {
         assert_eq!(instance_of_tab(), (provider, expected));
     }
 }
+
+fn weekly(model: Option<&str>) -> shared::UsageLimits {
+    limits("weekly", model)
+}
+
+fn limits(window: &str, model: Option<&str>) -> shared::UsageLimits {
+    shared::UsageLimits {
+        five_hour: None,
+        seven_day: None,
+        fetched_at: None,
+        usage_limited: Some(shared::UsageLimited {
+            window: window.to_string(),
+            resets_at: None,
+            model: model.map(str::to_string),
+        }),
+    }
+}
+
+/// Each tab's instance and limiting window, from the session list of the web
+/// and from the bootstrap of the native app, which must agree.
+async fn listed_limits(
+    w: &World,
+    viewer: &mut Viewer,
+    account: Uuid,
+    session: Uuid,
+) -> Vec<(u32, Option<String>, Option<String>)> {
+    viewer.send(&WebToServer::ListSessions).await;
+    let frame = viewer
+        .next("the session list", |frame| {
+            matches!(frame, ServerToWeb::Sessions { .. })
+        })
+        .await;
+    let ServerToWeb::Sessions { sessions } = frame else {
+        unreachable!()
+    };
+    let read = |panes: &[shared::MobilePaneSummary]| -> Vec<_> {
+        panes
+            .iter()
+            .map(|pane| {
+                (
+                    pane.pane_id,
+                    pane.codex_instance.clone(),
+                    pane.usage_limited
+                        .as_ref()
+                        .map(|limit| limit.window.clone()),
+                )
+            })
+            .collect()
+    };
+    let web = read(
+        &sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .expect("the session is listed")
+            .panes,
+    );
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{}/mobile/v1/bootstrap", w.address))
+        .bearer_auth(w.token(account))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let text = response.text().await.unwrap();
+    viewer.raw.push_str(&text);
+    let bootstrap: shared::MobileBootstrapResponse = serde_json::from_str(&text).unwrap();
+    let native = bootstrap
+        .sessions
+        .iter()
+        .find(|listed| listed.session.id == session)
+        .expect("the session is in the bootstrap");
+    assert_eq!(read(&native.session.panes), web);
+    web
+}
+
+/// A tab on an instance spends that instance's login, so the limit of the
+/// machine's own login says nothing about it, and the other way round.
+#[tokio::test]
+async fn a_tab_on_an_instance_never_shows_the_default_logins_limit() {
+    let w = world().await;
+    let mut daemon = w.daemon_here().await;
+    const LIMITED: &str = "0000000000c5";
+    const SCOPED: &str = "0000000000c6";
+    daemon
+        .report(vec![
+            signed_in(READY, None),
+            CodexInstanceReport {
+                limits: Some(weekly(None)),
+                ..signed_in(LIMITED, None)
+            },
+            CodexInstanceReport {
+                limits: Some(weekly(Some("o9"))),
+                ..signed_in(SCOPED, None)
+            },
+            // What a signed-out one reports is of a login that is gone.
+            CodexInstanceReport {
+                limits: Some(weekly(None)),
+                ..signed_out(FREE)
+            },
+        ])
+        .await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    let mut claude = tab(7, w.here, Some(LIMITED));
+    claude.provider = Provider::Claude;
+    let mut cli = running(
+        &w,
+        w.here,
+        HERE,
+        CLI,
+        vec![
+            tab(1, w.here, None),
+            tab(2, w.here, Some(READY)),
+            tab(3, w.here, Some(LIMITED)),
+            tab(4, w.here, Some(SCOPED)),
+            tab(5, w.here, Some(FREE)),
+            tab(6, w.here, Some("0000000000cf")),
+            claude,
+        ],
+    )
+    .await;
+    let (mut owner, _) = w.viewer(w.owner).await;
+    let expected = |default: Option<&str>| {
+        let row = |pane_id, id: Option<&str>, limit: Option<&str>| {
+            (pane_id, id.map(str::to_string), limit.map(str::to_string))
+        };
+        vec![
+            row(1, None, default),
+            row(2, Some(READY), None),
+            row(3, Some(LIMITED), Some("weekly")),
+            row(4, Some(SCOPED), None),
+            row(5, Some(FREE), None),
+            row(6, Some("0000000000cf"), None),
+            row(7, Some(LIMITED), None),
+        ]
+    };
+    assert_eq!(
+        listed_limits(&w, &mut owner, w.owner, w.project).await,
+        expected(None),
+        "an instance's limit is not the machine's own login's"
+    );
+
+    // The runtime reports the machine's own Codex login as blocked.
+    cli.send(&CliToServer::UsageLimits {
+        provider: Provider::Codex,
+        limits: limits("5-hour", None),
+    })
+    .await;
+    pane_frames(&w, &mut cli).await;
+    assert_eq!(
+        listed_limits(&w, &mut owner, w.owner, w.project).await,
+        expected(Some("5-hour"))
+    );
+
+    // Not running there now: no tab has a limit to show.
+    drop(cli);
+    eventually("the runtime to be gone", || {
+        w.state
+            .sessions
+            .instance_on_machine(&w.project, &w.here)
+            .is_none()
+    })
+    .await;
+    assert!(listed_limits(&w, &mut owner, w.owner, w.project)
+        .await
+        .iter()
+        .all(|(_, _, limit)| limit.is_none()));
+}
+
+/// A session list names the instance by its id alone. Its limit is shown to
+/// people who may see the instance, and its name, its login's label and the
+/// people behind it to nobody.
+#[tokio::test]
+async fn a_session_list_tells_nothing_about_an_instance_the_viewer_may_not_see() {
+    let w = world().await;
+    let mut daemon = w.daemon_here().await;
+    // Somebody else's project on the owner's machine. Its member reads it but
+    // may not use the machine, so they may not see its instances.
+    let hosted_owner = w.person("other").await;
+    let reader = w.person("reader").await;
+    let hosted = w.project_of(hosted_owner, w.owner).await;
+    w.state
+        .db
+        .add_project_member(
+            &hosted_owner.to_string(),
+            &hosted.to_string(),
+            &reader.to_string(),
+        )
+        .await
+        .unwrap();
+    w.state
+        .db
+        .add_project_cluster_placement(
+            &hosted.to_string(),
+            &w.owner.to_string(),
+            &w.owner.to_string(),
+            "test",
+        )
+        .await
+        .unwrap();
+    daemon
+        .send(&DaemonToServer::Heartbeat {
+            projects: vec![listed(&w.project), listed(&hosted)],
+        })
+        .await;
+    daemon
+        .report(vec![CodexInstanceReport {
+            limits: Some(weekly(None)),
+            ..signed_in(READY, Some(w.owner))
+        }])
+        .await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    let (mut cli, _) = register_cli(&w, w.owner, CLI).await;
+    cli.send(&CliToServer::SessionStart {
+        session_id: hosted,
+        project_id: Some(hosted),
+        machine_id: Some(w.here),
+        working_dir: Some("/work/hosted".to_string()),
+        hostname: Some(HERE.to_string()),
+        git_remote: None,
+        git_remote_url: None,
+        pane_type: None,
+        panes: Some(vec![tab(1, w.here, Some(READY)), tab(2, w.here, None)]),
+    })
+    .await;
+    // The machine's own login is blocked too, for another reason.
+    cli.send(&CliToServer::UsageLimits {
+        provider: Provider::Codex,
+        limits: limits("5-hour", None),
+    })
+    .await;
+    pane_frames(&w, &mut cli).await;
+    assert!(w
+        .state
+        .sessions
+        .instance_on_machine(&hosted, &w.here)
+        .is_some());
+
+    let (mut viewer, _) = w.viewer(reader).await;
+    viewer.attach(hosted).await;
+    assert_eq!(
+        listed_limits(&w, &mut viewer, reader, hosted).await,
+        vec![
+            (1, Some(READY.to_string()), None),
+            (2, None, Some("5-hour".to_string())),
+        ]
+    );
+    for value in [NAME, CHATGPT_EMAIL, "owner@apas.example", "weekly"] {
+        assert!(!viewer.raw.contains(value), "{value} went out");
+    }
+
+    // With the machine they may see it, limit included, and a list still has
+    // no name or account in it. An older client gets the same list.
+    w.join_cluster("reader", &[w.here]).await;
+    let (mut older, _, _) = w.viewer_with(reader, OLDER_WEB).await;
+    assert_eq!(
+        listed_limits(&w, &mut older, reader, hosted).await,
+        vec![
+            (1, Some(READY.to_string()), Some("weekly".to_string())),
+            (2, None, Some("5-hour".to_string())),
+        ]
+    );
+    for value in [NAME, CHATGPT_EMAIL] {
+        assert!(!older.raw.contains(value), "{value} went out");
+    }
+}

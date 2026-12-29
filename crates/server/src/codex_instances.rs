@@ -15,6 +15,7 @@ use crate::routes::ws_web::machine_label;
 use crate::session::codex_instances::{
     CodexLoginEnd, CodexMachineState, CodexRequestOrigin, CodexRequester, CodexViewDelivery,
 };
+use crate::session::instances::PaneOwner;
 use crate::state::AppState;
 use shared::{
     is_codex_instance_id, normalize_codex_instance_name, CodexInstanceAction, CodexInstanceReport,
@@ -1085,6 +1086,58 @@ pub(crate) async fn project_access_changed(state: &AppState, project_id: &str) {
 // ---------------------------------------------------------------------------
 // Tabs on an instance (design Decision 2)
 // ---------------------------------------------------------------------------
+
+/// Fill in the provider limit of each tab in `panes` that runs on a named
+/// instance, from that instance's own report, if `user_id` may see the
+/// instance. Otherwise there is none: a limit says something about somebody's
+/// account, and the machine's own login is not the one the tab spends.
+pub(crate) async fn fill_tab_limits(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    panes: &mut [shared::MobilePaneSummary],
+) {
+    let mut seen: HashMap<Uuid, bool> = HashMap::new();
+    for pane in panes {
+        let Some(instance_id) = pane
+            .codex_instance
+            .as_deref()
+            .filter(|_| pane.provider == shared::Provider::Codex)
+        else {
+            continue;
+        };
+        // As for every other tab: none while its machine is not running it.
+        let PaneOwner::Instance(running) = state.sessions.pane_owner(&session_id, pane.pane_id)
+        else {
+            continue;
+        };
+        let Some(machine_id) = running.machine_id else {
+            continue;
+        };
+        let may_see = match seen.get(&machine_id) {
+            Some(may_see) => *may_see,
+            None => {
+                let access = codex_access(state, user_id, machine_id, Some(session_id)).await;
+                seen.insert(machine_id, may_see(access));
+                may_see(access)
+            }
+        };
+        if !may_see {
+            continue;
+        }
+        let report = state
+            .sessions
+            .codex_machine(&machine_id)
+            .and_then(|machine| machine.report);
+        pane.usage_limited = report
+            .iter()
+            .flat_map(|report| &report.instances)
+            .find(|instance| instance.instance_id == instance_id)
+            .filter(|instance| instance.state == CodexSignInState::SignedIn)
+            .and_then(|instance| instance.limits.as_ref()?.usage_limited.clone())
+            .filter(|limited| limited.applies_to_model(pane.model.as_deref()));
+    }
+}
 
 enum TabInstance {
     SignedIn,

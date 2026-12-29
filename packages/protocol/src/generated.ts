@@ -2158,6 +2158,15 @@ export interface MobilePaneSummary {
    */
   awaiting_answer?: boolean;
   /**
+   * The opaque id of the named Codex instance the tab runs on; see
+   * [`PaneConfig::codex_instance`]. Absent for the machine's Default login,
+   * for other providers and from older servers; an older client ignores it.
+   * `usage_limited` of a tab that has one is that instance's own limit, and
+   * absent when this viewer may not see the instance. It is never the
+   * Default login's.
+   */
+  codex_instance?: string | null;
+  /**
    * Display name for the pane's host badge; see [`PaneConfig::hostname`].
    */
   hostname?: string | null;

@@ -222,6 +222,30 @@ describe("Rust protocol golden fixtures", () => {
     expect(validateServerMessage({ ...named, panes: [{ ...named.panes[0], codex_instance: 7 }] }).valid).toBe(false);
   });
 
+  it("keeps older viewers connected: their schemas accept a pane summary that names its Codex instance", async () => {
+    const { default: Ajv2020 } = await import("ajv/dist/2020.js");
+    const sessions = JSON.parse(readFileSync(`${fixturesDirectory}/server-sessions-codex-instance.json`, "utf8"));
+    const [, named] = sessions.sessions[0].panes;
+    expect(named.codex_instance).toBe("0a1b2c3d4e5f");
+    // Session lists go to every viewer, so the id needs no viewer capability.
+    for (const name of ["pre-autopilot", "pre-open-state"]) {
+      const legacySchema = JSON.parse(readFileSync(
+        fileURLToPath(new URL(`./legacy/server-to-web.${name}.schema.json`, import.meta.url)), "utf8"));
+      const summary = legacySchema.$defs.MobilePaneSummary;
+      expect(summary.properties.codex_instance, name).toBeUndefined();
+      expect(summary.additionalProperties, name).toBeUndefined();
+      expect(summary.unevaluatedProperties, name).toBeUndefined();
+      const validate = new Ajv2020({ allErrors: true, strict: false }).compile(legacySchema);
+      expect(validate(sessions), `${name}: ${JSON.stringify(validate.errors)}`).toBe(true);
+    }
+    const withPane = (pane: object) => validateServerMessage({
+      ...sessions, sessions: [{ ...sessions.sessions[0], panes: [pane] }],
+    });
+    expect(withPane({ ...named, codex_instance: 7 }).valid).toBe(false);
+    const { codex_instance: _codexInstance, ...onDefault } = named;
+    expect(withPane(onDefault).errors).toEqual([]);
+  });
+
   it("parses each Codex instance change and refuses an invented one", () => {
     const signIn = JSON.parse(readFileSync(`${fixturesDirectory}/web-change-codex-instance-sign-in.json`, "utf8"));
     const instance_id = signIn.action.instance_id;

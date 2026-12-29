@@ -3895,6 +3895,13 @@
           "type": "boolean",
           "default": false
         },
+        "codex_instance": {
+          "description": "The opaque id of the named Codex instance the tab runs on; see\n[`PaneConfig::codex_instance`]. Absent for the machine's Default login,\nfor other providers and from older servers; an older client ignores it.\n`usage_limited` of a tab that has one is that instance's own limit, and\nabsent when this viewer may not see the instance. It is never the\nDefault login's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "hostname": {
           "description": "Display name for the pane's host badge; see [`PaneConfig::hostname`].",
           "type": [

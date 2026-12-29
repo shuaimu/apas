@@ -2839,6 +2839,8 @@ fn autopilot_outbound_allowed(
 ///
 /// Shared by the web and mobile session lists so "this project is working" and
 /// "these agents are working" are answered from one place and cannot disagree.
+/// The limits of a tab on a named Codex instance depend on who asks and are
+/// left out here; [`crate::codex_instances::fill_tab_limits`] adds them.
 pub(crate) fn pane_summaries(
     state: &AppState,
     session_id: &Uuid,
@@ -2880,7 +2882,13 @@ pub(crate) fn pane_summaries(
                     | shared::Provider::Deepseek => Some(pane.provider),
                     _ => None,
                 };
+            // The CLI reports the limits of the machine's own login. A tab on
+            // a named Codex instance spends another one, whose limits only
+            // some viewers may see: `codex_instances::fill_tab_limits`.
+            let on_codex_instance =
+                pane.provider == shared::Provider::Codex && pane.codex_instance.is_some();
             let usage_limited = owner_cli
+                .filter(|_| !on_codex_instance)
                 .zip(usage_provider)
                 .and_then(|(cli_id, provider)| state.sessions.get_usage_limits(&cli_id, provider))
                 .and_then(|limits| {
@@ -2917,6 +2925,7 @@ pub(crate) fn pane_summaries(
                 usage_limited,
                 machine_id: pane.machine_id,
                 hostname: pane.hostname,
+                codex_instance: pane.codex_instance,
             }
         })
         .collect()
@@ -10155,6 +10164,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     for session in &mut sessions {
                         session.instances =
                             viewer_session_instances(&state, &session.id, &uid).await;
+                        crate::codex_instances::fill_tab_limits(
+                            &state,
+                            uid,
+                            session.id,
+                            &mut session.panes,
+                        )
+                        .await;
                     }
                     crate::open_state::fill_session_open_states(&state, sessions.iter_mut())
                         .await;
