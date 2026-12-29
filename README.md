@@ -340,9 +340,10 @@ and some another's, in the same project.
   on a phone. If the machine has named logins, a **Codex login** step asks which
   one to use. The tab keeps that login. It never changes to Default by itself.
 - **Sign out.** You can sign out a login you signed in to, and the machine's
-  owner can sign out any. Its tabs stop. To continue one of them, sign in again
-  and reboot the tab's agent. To be sure, also end the session in ChatGPT's
-  security settings.
+  owner can sign out any. All its tabs stop. The same happens when someone runs
+  Codex's `/logout` in one of them. To continue a tab, sign in again through
+  APAS, not with `codex login`, and reboot the tab's agent. To be sure, also end
+  the session in ChatGPT's security settings.
 
 **Before you sign in on someone else's machine:**
 

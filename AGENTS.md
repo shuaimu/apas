@@ -3716,23 +3716,25 @@ terminal turns.
 ## Named Codex instances
 
 Beside its own Codex login, the `~/.codex` of the user APAS runs as and now
-called **Default**, a machine can keep up to 20 **named Codex instances**. Each
-is a Codex home of its own with its own login, usually another person's, and a
-new Codex tab starts on the login chosen for it. The web says **Codex logins**.
-A *project instance* is something else: one machine's runtime of a project.
-Design record: `openspec/changes/add-named-codex-instances/`. **Not deployed**
-as of 2026-12-28.
+called **Default**, a machine can keep up to 20 **named Codex instances**: Codex
+homes with a login of their own, usually another person's. A new Codex tab
+starts on the login chosen for it. The web says **Codex logins**. A *project
+instance* is something else: one machine's runtime of a project. **Not deployed**
+as of 2026-12-28. Design record: `openspec/changes/add-named-codex-instances/`.
 
 **Storage** is on one machine's local disk, owned by the user APAS runs as:
 
 ```
 <root>/              0700
-  instances.json     0600  ids, names, who signed in, ChatGPT email and plan
+  instances.json     0600  ids, names, who signed in, ChatGPT email and plan,
+                           hashes of the accounts that were signed out here
   instances.lock     0600
   <id>/              0700  12 hexadecimal characters
     home/            0700  CODEX_HOME: config.toml, auth.json, sessions/
     sqlite/          0700  CODEX_SQLITE_HOME
     usage.json       0600  the last known limits
+  <id>               0600  an empty file where a deleted instance was. Keep it:
+                           a Codex still running there cannot store a login
 ```
 
 - `<root>` is `/var/lib/apas/users/<uid>/codex` on a provisioned machine (see
@@ -3779,30 +3781,42 @@ a token, a password or a second factor. The audit history holds ids, no
 instance name and no ChatGPT email.
 
 **A tab keeps its login** in `PaneConfig.codex_instance`; absent means Default.
-Rebooting the agent, the project or the daemon keeps it. Only a switch to
-another provider clears it.
+Only a switch to another provider clears it.
 
 - **It never falls back to Default.** The tab ends when its instance is signed
   out or deleted. It does not start on such an instance, nor while the list
   cannot be read. Its terminal says why. After a new sign-in, reboot the tab's
   agent: the conversation goes on with the new login. A tab of a deleted
-  instance can only be closed. Its history in APAS stays; Codex's own
-  conversation files are gone.
+  instance can only be closed. APAS keeps its history; Codex's own files go.
 - **Environment:** `CODEX_HOME=<root>/<id>/home`,
   `CODEX_SQLITE_HOME=<root>/<id>/sqlite`, `CODEX_ACCESS_TOKEN` and
   `CODEX_API_KEY` empty. An `apas` started inside such a tab drops these.
 - `apas run` tasks, native launches, the Codex summarizer and old agent panes
   always use Default.
-- **Limits belong to a login.** An instance's are read with its own login after
-  a sign-in, then only while a tab runs on it, at most every ten minutes. A
-  project reports the Default limits only for its Codex tabs on Default.
+- **Limits belong to a login.** An instance's are read after a sign-in, then
+  only while a tab runs on it, at most every ten minutes. A project reports the
+  Default limits only for its Codex tabs on Default.
 
 **A sign-in** uses OpenAI's device codes, valid for 15 minutes at most and held
 in memory only: after a daemon or server restart, start it again. **A sign-out**
-stops the instance's tabs in every project, runs Codex's own logout and removes
+ends the instance's tabs in every project, runs Codex's own logout and removes
 `auth.json`. The next daemon finishes one that was interrupted. Codex does not
 say when OpenAI failed to revoke the tokens, so people should also end the
 session in ChatGPT's security settings.
+
+- **A sign-out through APAS is final.** A Codex that still runs can write the
+  login back, so one that appears without a sign-in through APAS is then never
+  used, and is removed within seconds. The price: `codex login` by hand in that
+  `CODEX_HOME` no longer works. Sign in through APAS.
+- **A login that disappears is a sign-out too,** for example by Codex's own
+  `/logout` in one tab: every tab on that instance ends.
+- **When `auth.json` changes,** a private Codex is asked whose login it is. If
+  it is another account's, nobody is named any more. If that account was signed
+  out here before, its login was written back, and the instance is signed out
+  again. No answer changes nothing: the person stays shown, tabs go on, and
+  Codex is asked again, at least once a minute. Another person's login that is
+  there meanwhile carries the first person's name until Codex answers, and ends
+  with the first person's sign-out or access.
 
 **A login ends by itself** when its person's account is suspended or they have
 no route left to that machine: not its owner, no active cluster membership that
@@ -3812,10 +3826,16 @@ allows it, and no role in an active project of its owner that is on it.
   after it registers again. When a project leaves the machine, it happens at
   the first report after one hour; reports repeat about every 11 minutes.
 - **Suspending a project signs out the logins of people whose only route was
-  that project.** Reactivating it does not sign them in again. Closing a
-  project, or a machine or project being stopped or offline, ends nothing.
+  that project.** Closing a project, or a machine or project being stopped or
+  offline, ends nothing.
 - If the machine's owner is suspended, the logins stay on its disk, out of
   APAS's reach. Each person ends theirs at OpenAI.
+- The server keeps who signed in apart from a machine's last report, so an empty
+  or partial list loses nobody. After a server restart it learns this from the
+  machine's first list that is not empty. A login missing there that appears
+  later names nobody until its person signs in again or the server restarts:
+  only the machine's owner can sign it out, and it still ends with its person's
+  access.
 
 **Rollout: server, web, CLI.** Daemon, project CLI and viewer negotiate
 `codex_instances_v1` separately. An older one is sent nothing new and has
@@ -3827,18 +3847,28 @@ their login from `.apas`. On an NFS home, provision `/var/lib/apas` first.
 
 **Rollback:** close the tabs that use an instance, sign out and delete the
 instances, then roll back CLI, web and server. An older CLI starts such tabs on
-Default and leaves `<root>`, logins included, on the disk to remove by hand.
-Rolling back only web or server keeps the tabs running, but then nobody can
-sign out from APAS, and under an older server no login ends by itself.
+Default and leaves `<root>`, logins included, on the disk to remove by hand. As
+long as `master` is newer, the next **Reboot to update** installs the newer CLI
+again. Rolling back only server or web keeps the tabs running, but nobody can
+sign out from APAS then, and under an older server no login ends by itself.
+
+**Rehearsed on 2026-12-28** with stand-in providers: 25 tabs of all five
+providers in 5 projects, updated from 26.11.77 to the new CLI, rebooted with an
+instance's tab, rolled back and updated again, each through the web's reboot
+request. Every live provider kept its process, terminal identity and scrollback,
+and `.apas` stayed byte-identical. A tab whose provider had already exited is
+started again, as before this change.
 
 **Test:** `cargo build -p apas -p apas-server`, then
 `python3 scripts/test_codex_instances.py`, on Linux with unprivileged user
 namespaces. It runs the real server and daemon on loopback with a stand-in
 `codex`, then searches all they wrote for codes, tokens, names and emails. No
-result on the finished code is recorded here yet. **Not tested:** a real OpenAI
-sign-in, and with it a real logout and real limits; a Mac, for which the code is
-only type-checked; two machines; a real phone; and, outside unit tests, the
-`/var/lib/apas` root, since the script uses a config directory.
+result on the finished code is recorded here yet.
+
+**Not tested** by either: real providers, so no real OpenAI sign-in, logout or
+limits; the OMP extension and autopilot; Codex's shared background server; pane
+hosts from before 26.11.77; an NFS home; a second machine; the `/var/lib/apas`
+root (unit tests only); a Mac (type-checked only); a real phone.
 
 ## Loop prompt on Codex, Claude and OpenCode tabs
 
