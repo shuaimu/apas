@@ -12,7 +12,7 @@
 //! ([`CodexPeople::logins`]). That harms nobody but the machine that made the
 //! claim.
 
-use shared::{CodexInstanceAction, CodexMachineReport, CodexSignInState};
+use shared::{CodexInstanceAction, CodexMachineReport, CodexSignInState, CODEX_INSTANCES_MAX};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -40,10 +40,16 @@ enum Asked {
     SignIn,
     SignOut,
     Delete,
+    /// A sign-in that was under way in the first list, as after a server
+    /// restart. Nobody is shown its code or its failure, and it is cancelled.
+    /// It can complete before the machine hears of that, and then the login is
+    /// its person's as it would have been in that list.
+    SignInBefore,
 }
 
 /// A request that was passed on to the daemon of `account` and has not ended
 /// as far as is known. Only the kinds whose failure a daemon reports later.
+#[derive(Clone)]
 struct Request {
     id: String,
     account: Uuid,
@@ -63,6 +69,7 @@ impl Request {
     }
 }
 
+#[derive(Clone)]
 struct Login {
     person: Uuid,
     /// `None` while it is not decided, because the database could not be read.
@@ -72,10 +79,21 @@ struct Login {
 /// What one machine's people are known to have done. In memory only: after a
 /// restart nobody's request is known, and a sign-in that was under way is
 /// started again.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct CodexPeople {
+    /// The account whose instances are known since the server started. Its
+    /// first list, and no later one, can name people the server did not see
+    /// sign in. An empty one does not count: a daemon that did not find its
+    /// storage may send it, and it names nobody.
+    listed: Option<Uuid>,
     requests: Vec<Request>,
+    /// Whose logins the last list has as it says itself.
     logins: BTreeMap<String, Login>,
+    /// Whom the server last knew to be signed in to an instance, and has not
+    /// heard to be signed out. It outlives lists that leave the instance out
+    /// or say otherwise, as an older list does that was restored. Only a claim
+    /// that is believed, or not decided yet, is in here.
+    known: BTreeMap<String, Login>,
 }
 
 impl CodexPeople {
@@ -121,25 +139,20 @@ impl CodexPeople {
     }
 
     /// The people in `report` who are believed only if they have access to
-    /// the machine now. The first report of an account since the server
-    /// started, which is one without a `previous`, has logins of any age.
-    pub(super) fn to_check(
-        &self,
-        report: &CodexMachineReport,
-        previous: Option<&CodexMachineReport>,
-    ) -> Vec<Uuid> {
-        let mut people: Vec<Uuid> = report
-            .instances
-            .iter()
-            .filter(|instance| {
-                previous.is_none()
-                    || self
-                        .logins
-                        .get(&instance.instance_id)
-                        .is_some_and(|login| login.believed.is_none())
-            })
-            .filter_map(|instance| instance.signed_in_by)
-            .collect();
+    /// the machine now. The first list of `account` since the server started
+    /// has logins of any age, and sign-ins it passed on before.
+    pub(super) fn to_check(&self, account: Uuid, report: &CodexMachineReport) -> Vec<Uuid> {
+        let first = self.listed != Some(account);
+        let mut people = Vec::new();
+        for instance in &report.instances {
+            let undecided = self
+                .known
+                .get(&instance.instance_id)
+                .is_some_and(|login| login.believed.is_none());
+            people.extend(instance.signed_in_by.filter(|_| first || undecided));
+            let pending = instance.pending.as_ref().filter(|_| first);
+            people.extend(pending.map(|pending| pending.requested_by));
+        }
         people.sort();
         people.dedup();
         people
@@ -160,8 +173,13 @@ impl CodexPeople {
         previous: Option<&CodexMachineReport>,
         access: &HashMap<Uuid, bool>,
     ) -> Vec<(String, Uuid)> {
-        if previous.is_none() {
+        let first = self.listed != Some(account);
+        if first {
             self.logins.clear();
+        }
+        if first && !report.instances.is_empty() {
+            self.listed = Some(account);
+            self.known.clear();
         }
         self.requests.retain(|request| request.account == account);
         let mut completed = Vec::new();
@@ -179,11 +197,9 @@ impl CodexPeople {
             if let Some(failure) = &instance.failure {
                 if told != Some(failure) {
                     let person = failure.requested_by;
-                    if self
-                        .requests
-                        .iter()
-                        .any(|request| request.is_by(person, id))
-                    {
+                    if self.requests.iter().any(|request| {
+                        request.asked != Asked::SignInBefore && request.is_by(person, id)
+                    }) {
                         ended.push(person);
                     } else {
                         instance.failure = None;
@@ -202,6 +218,23 @@ impl CodexPeople {
                     request.started = true;
                     under_way = Some(request.person);
                 } else {
+                    let person = pending.requested_by;
+                    if first && access.get(&person) == Some(&true) {
+                        self.requests.push(Request {
+                            id: String::new(),
+                            account,
+                            instance_id: id.to_string(),
+                            person,
+                            asked: Asked::SignInBefore,
+                            started: true,
+                            sent: Instant::now(),
+                        });
+                    }
+                    if self.requests.iter().any(|request| {
+                        request.asked == Asked::SignInBefore && request.is_by(person, id)
+                    }) {
+                        under_way = Some(person);
+                    }
                     pending.requested_by = NOBODY;
                     pending.code = None;
                 }
@@ -209,35 +242,48 @@ impl CodexPeople {
 
             let before = self.logins.remove(id);
             let login = match (instance.state, instance.signed_in_by) {
-                (CodexSignInState::SignedOut, _) | (CodexSignInState::SignedIn, None) => None,
+                (CodexSignInState::SignedOut, _) => {
+                    self.known.remove(id);
+                    None
+                }
+                (CodexSignInState::SignedIn, None) => None,
                 (CodexSignInState::Unknown, None) => before,
                 (state, Some(person)) => {
-                    let before = before.filter(|login| login.person == person);
-                    let signed_in = state == CodexSignInState::SignedIn
-                        && self.requests.iter().any(|request| {
-                            request.asked == Asked::SignIn && request.is_by(person, id)
-                        });
-                    let believed = if signed_in {
+                    let completes = |asked: Asked| {
+                        state == CodexSignInState::SignedIn
+                            && self
+                                .requests
+                                .iter()
+                                .any(|request| request.asked == asked && request.is_by(person, id))
+                    };
+                    let known = self.known.get(id).filter(|login| login.person == person);
+                    let believed = if completes(Asked::SignIn) {
                         completed.push((id.to_string(), person));
                         ended.push(person);
                         Some(true)
+                    } else if completes(Asked::SignInBefore) {
+                        ended.push(person);
+                        Some(true)
                     } else {
-                        match before {
-                            Some(Login {
-                                believed: Some(believed),
-                                ..
-                            }) => Some(believed),
-                            None if previous.is_some() => Some(false),
+                        match known {
+                            Some(login) if login.believed.is_some() => login.believed,
+                            None if !first => Some(false),
                             _ => access.get(&person).copied(),
                         }
                     };
-                    Some(Login { person, believed })
+                    let login = Login { person, believed };
+                    if believed != Some(false) {
+                        self.known.insert(id.to_string(), login.clone());
+                    } else if known.is_some() {
+                        self.known.remove(id);
+                    }
+                    Some(login)
                 }
             };
 
             self.requests.retain(|request| {
                 let done = match request.asked {
-                    Asked::SignIn => under_way != Some(request.person),
+                    Asked::SignIn | Asked::SignInBefore => under_way != Some(request.person),
                     Asked::SignOut => instance.state == CodexSignInState::SignedOut,
                     // Until the instance is gone from the report.
                     Asked::Delete => false,
@@ -257,18 +303,29 @@ impl CodexPeople {
             }
         }
         self.logins = logins;
-        // Of an instance that is gone.
+        // Of an instance that is gone. One that was deleted stays gone.
+        let is_there = |id: &str| {
+            report
+                .instances
+                .iter()
+                .any(|instance| instance.instance_id == id)
+        };
         self.requests.retain(|request| {
-            !request.started
-                || report
-                    .instances
-                    .iter()
-                    .any(|instance| instance.instance_id == request.instance_id)
+            let gone = request.started && !is_there(&request.instance_id);
+            if gone && request.asked == Asked::Delete {
+                self.known.remove(&request.instance_id);
+            }
+            !gone
         });
+        // A daemon that makes up ever new instances must not make this grow.
+        if self.known.len() > 2 * CODEX_INSTANCES_MAX {
+            self.known.retain(|id, _| is_there(id));
+        }
         completed
     }
 
-    /// Whose logins the machine has as it says itself, believed or not.
+    /// Whose logins the machine had in its last list as it says itself,
+    /// believed or not.
     pub(super) fn logins(&self) -> impl Iterator<Item = CodexLogin> + '_ {
         self.logins.iter().map(|(instance_id, login)| CodexLogin {
             instance_id: instance_id.clone(),

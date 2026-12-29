@@ -389,6 +389,261 @@ async fn a_replaced_login_is_not_the_persons_before() {
     }
 }
 
+/// The machine cannot use its instances. What it lists then says nothing.
+fn unusable(instances: Vec<CodexInstanceReport>) -> DaemonToServer {
+    DaemonToServer::CodexInstances {
+        report: Box::new(CodexMachineReport {
+            unavailable_reason: Some("The list cannot be read.".to_string()),
+            instances,
+        }),
+    }
+}
+
+fn list(instances: Vec<CodexInstanceReport>) -> DaemonToServer {
+    DaemonToServer::CodexInstances {
+        report: Box::new(CodexMachineReport {
+            unavailable_reason: None,
+            instances,
+        }),
+    }
+}
+
+/// A daemon that starts before its storage is in order reports no instances,
+/// with a reason or, if it looked for them elsewhere, without one. That is not
+/// yet the first list, whose logins are their people's if they have access.
+#[tokio::test]
+async fn a_daemon_that_finds_its_storage_later_has_its_first_list_then() {
+    for before in [
+        unusable(vec![]),
+        unusable(vec![signed_out(USED)]),
+        list(vec![]),
+    ] {
+        let w = world().await;
+        let member = w.person("member").await;
+        let gone = w.person("gone").await;
+        let mut daemon = w.daemon_here().await;
+        w.join_cluster("member", &[w.here]).await;
+        let (mut viewer, _) = w.viewer(member).await;
+        let (mut owner, _) = w.viewer(w.owner).await;
+        daemon.send(&before).await;
+        let logins = vec![signed_in(USED, Some(member)), signed_in(OTHER, Some(gone))];
+        daemon.report(logins).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        let view = last_view(&mut viewer, w.here).await;
+        let theirs = instance(&view, USED);
+        assert!(theirs.signed_in_by_me && theirs.can_sign_out, "{before:?}");
+        let view = last_view(&mut owner, w.here).await;
+        assert_eq!(instance(&view, OTHER).signed_in_by_email, None);
+        let commands = w.commands(&mut daemon, w.here).await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].action, sign_out(OTHER));
+        assert_eq!(w.audit_rows().await, vec![]);
+    }
+}
+
+/// What a machine says for a while does not make it forgotten who signed in:
+/// that it cannot use its instances, that it has none or others, or what an
+/// older list has that was restored. While the machine names somebody else or
+/// nobody, the login is not shown as theirs.
+#[tokio::test]
+async fn a_login_is_its_persons_again_after_a_list_without_it() {
+    let w = world().await;
+    let member = w.person("member").await;
+    let mut daemon = w.daemon_here().await;
+    w.join_cluster("member", &[w.here]).await;
+    let (mut viewer, _) = w.viewer(member).await;
+    w.start_sign_in(&mut daemon, w.here, member, USED).await;
+    let login = || vec![signed_in(USED, Some(member)), signed_out(OTHER)];
+    daemon.report(login()).await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    let recorded = w.audit_rows().await;
+    for between in [
+        unusable(vec![]),
+        unusable(vec![signed_out(USED)]),
+        list(vec![]),
+        list(vec![signed_out(OTHER)]),
+        list(vec![signed_in(USED, Some(w.owner))]),
+        list(vec![signed_in(USED, None)]),
+    ] {
+        daemon.send(&between).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        let view = last_view(&mut viewer, w.here).await;
+        let shown = view
+            .instances
+            .iter()
+            .any(|instance| instance.signed_in_by_me || instance.signed_in_by_email.is_some());
+        assert!(!shown, "{between:?}");
+        daemon.report(login()).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        let view = last_view(&mut viewer, w.here).await;
+        let theirs = instance(&view, USED);
+        assert!(theirs.signed_in_by_me && theirs.can_sign_out, "{between:?}");
+    }
+    assert_eq!(w.audit_rows().await, recorded);
+
+    // They lose access while the machine cannot sign anybody out. It is asked
+    // once it can, and the history names them.
+    daemon.send(&unusable(vec![])).await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    access_ends::End::ClusterMembershipRevoked
+        .happen(&w, member, member)
+        .await;
+    assert_eq!(w.commands(&mut daemon, w.here).await, vec![]);
+    daemon.report(login()).await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    let commands = w.commands(&mut daemon, w.here).await;
+    let [command] = &commands[..] else {
+        panic!("expected one command, got {commands:?}");
+    };
+    assert_eq!(command.action, sign_out(USED));
+    daemon.accept(command).await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    let (_, action, _, _, details) = w.audit_rows().await.pop().unwrap();
+    assert_eq!(action, "codex_instance_signed_out");
+    assert_eq!(details["user_id"], member.to_string());
+}
+
+/// `daemon` claims logins and sign-ins of `victim` on known instances and on
+/// a new one, and no viewer is told that any is theirs.
+async fn claims_name_nobody(
+    w: &World,
+    daemon: &mut Daemon,
+    viewers: &mut [Viewer],
+    victim: Uuid,
+    after: &str,
+) {
+    let ids = [USED, OTHER, "0000000000c3"];
+    for claim in [
+        ids.map(|id| signed_in(id, Some(victim))),
+        ids.map(|id| signing_in(id, victim, LINK)),
+        ids.map(|id| signed_in(id, Some(victim))),
+    ] {
+        daemon.report(claim.to_vec()).await;
+        w.handled(daemon, w.here, HERE).await;
+        for viewer in &mut *viewers {
+            for instance in last_view(viewer, w.here).await.instances {
+                let named = instance.signed_in_by_me
+                    || instance.signed_in_by_email.is_some()
+                    || instance
+                        .signing_in
+                        .is_some_and(|signing_in| signing_in.mine);
+                assert!(!named, "after {after}: {}", instance.instance_id);
+            }
+            assert!(!viewer.raw.contains(USER_CODE), "after {after}");
+        }
+    }
+}
+
+/// None of that gives a daemon a second first list, in which it could name
+/// somebody the server never saw sign in, or somebody whose login ended.
+#[tokio::test]
+async fn a_daemon_cannot_start_over_to_name_somebody() {
+    let w = world().await;
+    let victim = w.person("victim").await;
+    let mut daemon = w.daemon_here().await;
+    w.join_cluster("victim", &[w.here]).await;
+    let (viewer, _) = w.viewer(victim).await;
+    let (mut owner, _) = w.viewer(w.owner).await;
+    // Two logins that were the victim's: one is signed out, one deleted.
+    for id in [USED, OTHER] {
+        w.start_sign_in(&mut daemon, w.here, victim, id).await;
+    }
+    let both = [USED, OTHER].map(|id| signed_in(id, Some(victim)));
+    daemon.report(both.to_vec()).await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    owner.ask(w.here, None, "delete", delete(OTHER)).await;
+    let command = daemon.command().await;
+    daemon.accept(&command).await;
+    daemon.report(vec![signed_out(USED)]).await;
+    w.handled(&mut daemon, w.here, HERE).await;
+    let recorded = w.audit_rows().await;
+
+    let peers = &mut [viewer, owner];
+    claims_name_nobody(&w, &mut daemon, peers, victim, "none").await;
+    for (detour, frame) in [
+        ("unusable", unusable(vec![])),
+        ("empty", list(vec![])),
+        ("others", list(vec![signed_out(FREE)])),
+    ] {
+        daemon.send(&frame).await;
+        claims_name_nobody(&w, &mut daemon, peers, victim, detour).await;
+    }
+    w.disconnect(daemon, w.here).await;
+    let mut daemon = w.daemon_here().await;
+    claims_name_nobody(&w, &mut daemon, peers, victim, "registered again").await;
+    let older = [w.project];
+    let (older, _) = w.daemon_as(w.owner, w.here, HERE, &older, &[]).await;
+    w.disconnect(older, w.here).await;
+    let mut daemon = w.daemon_here().await;
+    claims_name_nobody(&w, &mut daemon, peers, victim, "an older version").await;
+    assert_eq!(w.audit_rows().await, recorded);
+}
+
+/// After a restart the server cancels a sign-in that was under way, and it
+/// may complete before the machine hears of that. The login is its person's
+/// then, as if it had completed a moment earlier, but no code or failure of it
+/// is shown and nothing is recorded: the server did not see it asked for.
+#[tokio::test]
+async fn a_sign_in_that_a_restarted_server_cancels_too_late_is_the_persons() {
+    let mut w = world().await;
+    let member = w.person("member").await;
+    let gone = w.person("gone").await;
+    let daemon = w.daemon_here().await;
+    w.join_cluster("member", &[w.here]).await;
+    w.restart().await;
+    drop(daemon);
+    let (mut viewer, _) = w.viewer(member).await;
+    let (mut owner, _) = w.viewer(w.owner).await;
+    let mut daemon = w.daemon_here().await;
+    let under_way_before = || {
+        vec![
+            signing_in(FREE, member, LINK),
+            signing_in(OTHER, gone, LINK),
+            signing_in(USED, member, LINK),
+        ]
+    };
+    // A second report changes nothing while they are under way.
+    for _ in 0..2 {
+        daemon.report(under_way_before()).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        let view = last_view(&mut viewer, w.here).await;
+        for id in [FREE, OTHER, USED] {
+            assert_eq!(under_way(&view, id), Some((false, false)));
+        }
+    }
+    let commands = w.commands(&mut daemon, w.here).await;
+    assert_eq!(commands.len(), 3);
+    for command in &commands {
+        daemon
+            .answer(&command.request_id, refused(NO_SIGN_IN))
+            .await;
+    }
+    // One ends without a login, with a text for its person.
+    let words = "Type WXYZ-12345 at the page to continue.";
+    for third in [failed(USED, member, words), signed_in(USED, Some(member))] {
+        let first_two = [(FREE, member), (OTHER, gone)];
+        let mut logins = first_two
+            .map(|(id, person)| signed_in(id, Some(person)))
+            .to_vec();
+        logins.push(third);
+        daemon.report(logins).await;
+        w.handled(&mut daemon, w.here, HERE).await;
+        let view = last_view(&mut viewer, w.here).await;
+        let theirs = instance(&view, FREE);
+        assert!(theirs.signed_in_by_me && theirs.can_sign_out);
+        assert!(!instance(&view, USED).signed_in_by_me);
+        assert_eq!(instance(&view, USED).failure, None);
+        let view = last_view(&mut owner, w.here).await;
+        assert_eq!(instance(&view, OTHER).signed_in_by_email, None);
+        assert_eq!(instance(&view, USED).signed_in_by_email, None);
+    }
+    assert!(!viewer.raw.contains(USER_CODE));
+    let commands = w.commands(&mut daemon, w.here).await;
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].action, sign_out(OTHER));
+    assert_eq!(w.audit_rows().await, vec![]);
+}
+
 /// The server restarts while a person is at OpenAI's page. The sign-in cannot
 /// be told from one that nobody asked for, so its code is not shown again; it
 /// is cancelled, and the person starts another. Logins of before are theirs if

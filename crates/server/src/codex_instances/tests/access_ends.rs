@@ -39,7 +39,7 @@ fn asked(commands: &[CodexInstanceCommand]) -> Vec<(Option<Uuid>, CodexInstanceA
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum End {
+pub(super) enum End {
     ClusterMembershipRevoked,
     MachineTakenAway,
     RemovedFromProjectByOwner,
@@ -89,7 +89,7 @@ impl End {
     }
 
     /// End it the way people do. A project goes to `heir`.
-    async fn happen(self, w: &World, person: Uuid, heir: Uuid) {
+    pub(super) async fn happen(self, w: &World, person: Uuid, heir: Uuid) {
         let (status, text) = self.ask(w, person, heir).await;
         assert!(status.is_success(), "{self:?}: {status} {text}");
         assert!(!text.contains("\"success\":false"), "{self:?}: {text}");
