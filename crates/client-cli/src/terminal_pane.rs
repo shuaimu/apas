@@ -60,14 +60,17 @@ pub(crate) type CodexLease = Box<dyn Send + Sync>;
 #[derive(Clone)]
 pub struct CodexInstanceTab {
     id: String,
+    /// Which sign-in to the instance the tab was let onto.
+    sign_in: String,
     /// Taken when the terminal ends, and dropped once its Codex is gone.
     lease: Arc<Mutex<Option<Arc<CodexLease>>>>,
 }
 
 impl CodexInstanceTab {
-    pub(crate) fn new(id: &str, lease: CodexLease) -> Self {
+    pub(crate) fn new(id: &str, sign_in: &str, lease: CodexLease) -> Self {
         Self {
             id: id.to_string(),
+            sign_in: sign_in.to_string(),
             lease: Arc::new(Mutex::new(Some(Arc::new(lease)))),
         }
     }
@@ -79,12 +82,20 @@ impl CodexInstanceTab {
         let lease = self.lease.lock().ok().and_then(|lease| lease.clone());
         Self {
             id: self.id.clone(),
+            sign_in: self.sign_in.clone(),
             lease: Arc::new(Mutex::new(lease)),
         }
     }
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn login(&self) -> crate::pane_host::CodexLogin<'_> {
+        crate::pane_host::CodexLogin {
+            instance: &self.id,
+            sign_in: &self.sign_in,
+        }
     }
 
     /// Take the lease of a terminal that is ending, with the processes it
@@ -531,7 +542,7 @@ impl HostedTerminalHandle {
         let (descriptor, credential, _paths) = crate::pane_host::launch_host(
             session_id,
             pane_id,
-            codex_instance.as_ref().map(CodexInstanceTab::id),
+            codex_instance.as_ref().map(CodexInstanceTab::login),
         )?;
         let handshake = (|| -> Result<Self> {
             let mut stream = crate::pane_host::connect_with_retry(
@@ -597,7 +608,7 @@ impl HostedTerminalHandle {
     ) -> Result<Option<Self>> {
         // Adopting a host keeps the login its process started with, so one on
         // another login is ended first, or nothing starts.
-        let login = codex_instance.as_ref().map(CodexInstanceTab::id);
+        let login = codex_instance.as_ref().map(CodexInstanceTab::login);
         crate::pane_host::end_hosts_on_another_login(session_id, pane_id, login)?;
         let Some((_path, mut descriptor)) =
             crate::pane_host::descriptor_for_pane(session_id, pane_id)?
@@ -2040,7 +2051,11 @@ mod tests {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let counted_out = Arc::new(AtomicBool::new(false));
-        let tab = CodexInstanceTab::new("0123456789ab", Box::new(CountedOut(counted_out.clone())));
+        let tab = CodexInstanceTab::new(
+            "0123456789ab",
+            "A",
+            Box::new(CountedOut(counted_out.clone())),
+        );
         let (tx, rx) = tokio_mpsc::channel(64);
         let handle = TerminalHandle::spawn(
             7,
@@ -2146,7 +2161,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn one_ended_attempt_at_a_terminal_does_not_count_out_the_next() {
         let counted_out = Arc::new(AtomicBool::new(false));
-        let tab = CodexInstanceTab::new("0123456789ab", Box::new(CountedOut(counted_out.clone())));
+        let tab = CodexInstanceTab::new(
+            "0123456789ab",
+            "A",
+            Box::new(CountedOut(counted_out.clone())),
+        );
         let (ended, next) = (tab.for_terminal(), tab.for_terminal());
         drop(tab);
         ended.leave(None).unwrap().ended();
@@ -2210,7 +2229,11 @@ mod tests {
                 .collect()
         });
         let counted_out = Arc::new(AtomicBool::new(false));
-        let tab = CodexInstanceTab::new("0123456789ab", Box::new(CountedOut(counted_out.clone())));
+        let tab = CodexInstanceTab::new(
+            "0123456789ab",
+            "A",
+            Box::new(CountedOut(counted_out.clone())),
+        );
         let (tx, _rx) = tokio_mpsc::channel(64);
         let project = descriptor.project_id;
         let handle =
@@ -2319,6 +2342,12 @@ mod tests {
         std::env::set_var("XDG_RUNTIME_DIR", root.path());
 
         let (project, pane_id, id) = (Uuid::new_v4(), 7, "0123456789ab");
+        let login = |sign_in| {
+            Some(pane_host::CodexLogin {
+                instance: id,
+                sign_in,
+            })
+        };
         let runtime_id = Uuid::new_v4();
         let paths = pane_host::runtime_paths(project, pane_id, runtime_id).unwrap();
         let descriptor = pane_host::RuntimeDescriptor {
@@ -2330,11 +2359,11 @@ mod tests {
             owner_uid: unsafe { libc::getuid() },
             controller_generation: 1,
             controller_id: None,
-            session_name: "ph_7_adoption_test".to_string(),
+            session_name: pane_host::host_session_name(pane_id, runtime_id, login("A")),
             socket_path: paths.socket.clone(),
             credential_path: paths.credential.clone(),
             created_at_unix_ms: 0,
-            codex_instance: Some(id.to_string()),
+            codex_instance: None,
         };
         pane_host::write_private(&paths.credential, b"test-credential").unwrap();
         pane_host::write_descriptor(&paths.descriptor, &descriptor).unwrap();
@@ -2392,7 +2421,7 @@ mod tests {
         drop(stream);
 
         let counted_out = Arc::new(AtomicBool::new(false));
-        let tab = CodexInstanceTab::new(id, Box::new(CountedOut(counted_out.clone())));
+        let tab = CodexInstanceTab::new(id, "A", Box::new(CountedOut(counted_out.clone())));
         let (tx, _rx) = tokio_mpsc::channel(64);
         let handle = HostedTerminalHandle::adopt_existing(pane_id, project, Some(tab), tx)
             .unwrap()
@@ -2403,17 +2432,22 @@ mod tests {
         assert!(!counted_out.load(Ordering::SeqCst));
 
         // The same machine a moment later, with a host on this instance and a
-        // tab on the Default login, and the other way round: never adopted.
+        // tab on the Default login, the other way round, and with a host from
+        // before someone else signed in to the instance: never adopted.
         let mut refused = Vec::new();
-        for (pane_id, running, wanted) in [(8, Some(id), None), (9, None, Some(id))] {
-            let paths = pane_host::runtime_paths(project, pane_id, Uuid::new_v4()).unwrap();
+        for (pane_id, running, wanted) in [
+            (8, login("A"), None),
+            (9, None, Some("A")),
+            (10, login("A"), Some("B")),
+        ] {
+            let runtime_id = Uuid::new_v4();
+            let paths = pane_host::runtime_paths(project, pane_id, runtime_id).unwrap();
             let other = pane_host::RuntimeDescriptor {
                 pane_id,
-                runtime_id: Uuid::new_v4(),
-                session_name: format!("ph_{pane_id}_adoption_test"),
+                runtime_id,
+                session_name: pane_host::host_session_name(pane_id, runtime_id, running),
                 socket_path: paths.socket.clone(),
                 credential_path: paths.credential.clone(),
-                codex_instance: running.map(ToString::to_string),
                 ..descriptor.clone()
             };
             pane_host::write_private(&paths.credential, b"test-credential").unwrap();
@@ -2427,7 +2461,7 @@ mod tests {
                 &other.session_name,
                 "sleep 120",
             ]));
-            let tab = wanted.map(|id| CodexInstanceTab::new(id, Box::new(())));
+            let tab = wanted.map(|sign_in| CodexInstanceTab::new(id, sign_in, Box::new(())));
             let (tx, _rx) = tokio_mpsc::channel(64);
             let adopted = HostedTerminalHandle::adopt_existing(pane_id, project, tab, tx);
             refused.push(
@@ -2451,7 +2485,7 @@ mod tests {
         }
         assert!(ended, "a sign-out waits 15 seconds");
         assert!(!running, "its Codex outlived the lease");
-        assert_eq!(refused, [true, true], "a host on another login was kept");
+        assert_eq!(refused, [true; 3], "a host on another login was kept");
     }
 
     /// Autopilot reports a pause on a tab's behalf only when its agent ended

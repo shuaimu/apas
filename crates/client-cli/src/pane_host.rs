@@ -7,6 +7,7 @@
 use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use shared::{Provider, TerminalLifecycle};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -55,11 +56,70 @@ pub struct RuntimeDescriptor {
     pub socket_path: PathBuf,
     pub credential_path: PathBuf,
     pub created_at_unix_ms: u64,
-    /// The Codex instance whose login this host's process runs on, so that a
-    /// tab adopts only a process on its own login. Absent on the Default login
-    /// and for every other provider, as in a descriptor from before instances.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The Codex instance whose login this host's process runs on. `None` on
+    /// the Default login and for every other provider. Read from the session
+    /// name, see [`host_session_name`].
+    #[serde(skip)]
     pub codex_instance: Option<String>,
+}
+
+/// The login of a Codex instance that a process was started on.
+#[derive(Clone, Copy)]
+pub struct CodexLogin<'a> {
+    pub instance: &'a str,
+    /// `TabLease::sign_in`: another text after every sign-in.
+    pub sign_in: &'a str,
+}
+
+/// The name of a host's tmux session. It also says which Codex login the
+/// host's process runs on, so that a tab adopts only a process on its own.
+///
+/// It is in the name because a host rewrites `runtime.json` each time it is
+/// adopted, and one that runs an older APAS would drop a field it does not
+/// know. The name comes back unchanged from all of them. A host on the Default
+/// login, or with another provider, has the name it always had.
+///
+/// The name is shown and logged, so it holds only a digest of the sign-in.
+pub(crate) fn host_session_name(
+    pane_id: u32,
+    runtime_id: Uuid,
+    login: Option<CodexLogin<'_>>,
+) -> String {
+    let login = login.map(login_suffix).unwrap_or_default();
+    format!("{}{login}", host_session_base(pane_id, runtime_id))
+}
+
+fn host_session_base(pane_id: u32, runtime_id: Uuid) -> String {
+    format!("ph_{pane_id}_{}", &runtime_id.simple().to_string()[..8])
+}
+
+const LOGIN_SUFFIX: &str = "_codex_";
+
+fn login_suffix(login: CodexLogin<'_>) -> String {
+    let sign_in: String = Sha256::digest(login.sign_in.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{LOGIN_SUFFIX}{}_{sign_in}", sanitize(login.instance))
+}
+
+impl RuntimeDescriptor {
+    /// What the session name says about the login. Empty for the Default one.
+    fn login_suffix(&self) -> &str {
+        self.session_name
+            .strip_prefix(&host_session_base(self.pane_id, self.runtime_id))
+            .unwrap_or_default()
+    }
+
+    fn runs_on(&self, login: Option<CodexLogin<'_>>) -> bool {
+        self.login_suffix() == login.map(login_suffix).unwrap_or_default()
+    }
+
+    fn named_codex_instance(&self) -> Option<String> {
+        let login = self.login_suffix().strip_prefix(LOGIN_SUFFIX)?;
+        let (instance, _sign_in) = login.rsplit_once('_')?;
+        Some(instance.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -519,7 +579,8 @@ pub fn write_descriptor(path: &Path, descriptor: &RuntimeDescriptor) -> Result<(
 
 pub fn read_descriptor(path: &Path) -> Result<RuntimeDescriptor> {
     verify_private_file(path)?;
-    let descriptor: RuntimeDescriptor = serde_json::from_slice(&fs::read(path)?)?;
+    let mut descriptor: RuntimeDescriptor = serde_json::from_slice(&fs::read(path)?)?;
+    descriptor.codex_instance = descriptor.named_codex_instance();
     if descriptor.protocol_version != HOST_PROTOCOL_VERSION {
         bail!(
             "incompatible pane-host protocol {}",
@@ -656,7 +717,7 @@ pub fn persistent_hosting_available() -> bool {
 pub fn launch_host(
     project_id: Uuid,
     pane_id: u32,
-    codex_instance: Option<&str>,
+    login: Option<CodexLogin<'_>>,
 ) -> Result<(RuntimeDescriptor, String, RuntimePaths)> {
     if !persistent_hosting_available() {
         bail!("persistent pane hosting prerequisites are unavailable");
@@ -669,7 +730,7 @@ pub fn launch_host(
     let paths = runtime_paths(project_id, pane_id, runtime_id)?;
     let credential = random_credential()?;
     write_private(&paths.credential, credential.as_bytes())?;
-    let session_name = format!("ph_{pane_id}_{}", &runtime_id.simple().to_string()[..8]);
+    let session_name = host_session_name(pane_id, runtime_id, login);
     let descriptor = RuntimeDescriptor {
         protocol_version: HOST_PROTOCOL_VERSION,
         project_id,
@@ -683,7 +744,7 @@ pub fn launch_host(
         socket_path: paths.socket.clone(),
         credential_path: paths.credential.clone(),
         created_at_unix_ms: now_unix_ms(),
-        codex_instance: codex_instance.map(ToString::to_string),
+        codex_instance: login.map(|login| login.instance.to_string()),
     };
     write_descriptor(&paths.descriptor, &descriptor)?;
 
@@ -796,16 +857,14 @@ pub fn descriptor_for_pane(
 }
 
 /// End this pane's hosts whose process runs on another Codex login than
-/// `codex_instance` (`None` is the Default login). An error means one may
-/// still run.
+/// `login` (`None` is the Default login), which includes an earlier sign-in to
+/// the same instance. An error means one may still run.
 pub fn end_hosts_on_another_login(
     project_id: Uuid,
     pane_id: u32,
-    codex_instance: Option<&str>,
+    login: Option<CodexLogin<'_>>,
 ) -> Result<usize> {
-    end_hosts_where(project_id, pane_id, |host| {
-        host.codex_instance.as_deref() != codex_instance
-    })
+    end_hosts_where(project_id, pane_id, |host| !host.runs_on(login))
 }
 
 /// End every host of a pane that may not run.
@@ -2171,8 +2230,9 @@ mod tests {
     }
 
     /// Adopting a host keeps the login its process started with, so a pane may
-    /// adopt only a host on its own. A host on the Default login, and one from
-    /// before instances, are the same file and are adopted as before.
+    /// adopt only a host on its own: the same instance, and the same sign-in to
+    /// it. A host on the Default login, and one from before instances, are the
+    /// same file and are adopted as before.
     #[test]
     fn a_pane_adopts_only_a_host_on_its_own_codex_login() {
         let _env = crate::project::test_support::env_lock();
@@ -2183,7 +2243,7 @@ mod tests {
         let project = Uuid::new_v4();
         // The session names belong to no tmux server, so nothing real is
         // signalled.
-        let host = |pane_id: u32, codex_instance: Option<&str>| {
+        let host = |pane_id: u32, login: Option<CodexLogin<'_>>| {
             let runtime_id = Uuid::new_v4();
             let paths = runtime_paths(project, pane_id, runtime_id).unwrap();
             let descriptor = RuntimeDescriptor {
@@ -2196,46 +2256,76 @@ mod tests {
                 controller_generation: 1,
                 owner_uid: unsafe { libc::getuid() },
                 created_at_unix_ms: 0,
-                codex_instance: codex_instance.map(ToString::to_string),
-                session_name: format!("ph_{pane_id}_login_test"),
+                codex_instance: None,
+                session_name: host_session_name(pane_id, runtime_id, login),
                 socket_path: paths.socket.clone(),
                 credential_path: paths.credential.clone(),
             };
             write_descriptor(&paths.descriptor, &descriptor).unwrap();
             paths
         };
-        let login_of = |pane_id| {
+        let instance_of = |pane_id| {
             descriptor_for_pane(project, pane_id)
                 .unwrap()
                 .map(|(_, host)| host.codex_instance)
         };
+        let ended = |pane_id, wanted| end_hosts_on_another_login(project, pane_id, wanted).unwrap();
+        let on = |instance, sign_in| Some(CodexLogin { instance, sign_in });
         let (one, two) = ("0123456789ab", "ba9876543210");
+        let sign_in = "a text that is not to be shown";
 
-        // The Default login: nothing in the file, and nothing ended.
+        // The Default login: the name and the file it always had.
         let on_default = host(1, None);
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(&on_default.descriptor).unwrap()).unwrap();
         assert!(written.get("codex_instance").is_none());
-        assert_eq!(end_hosts_on_another_login(project, 1, None).unwrap(), 0);
-        assert_eq!(login_of(1), Some(None));
+        let name = written["session_name"].as_str().unwrap();
+        assert_eq!(name.len(), "ph_1_".len() + 8);
+        assert_eq!(ended(1, None), 0);
+        assert_eq!(instance_of(1), Some(None));
 
-        host(2, Some(one));
-        assert_eq!(
-            end_hosts_on_another_login(project, 2, Some(one)).unwrap(),
-            0
-        );
-        assert_eq!(login_of(2), Some(Some(one.to_string())));
+        let on_one = host(2, on(one, sign_in));
+        // A host rewrites the file when it is adopted. From an older APAS it
+        // knows these fields and no others.
+        let known = [
+            "protocol_version",
+            "project_id",
+            "pane_id",
+            "runtime_id",
+            "instance_id",
+            "owner_uid",
+            "controller_generation",
+            "controller_id",
+            "session_name",
+            "socket_path",
+            "credential_path",
+            "created_at_unix_ms",
+        ];
+        let mut rewritten: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&fs::read(&on_one.descriptor).unwrap()).unwrap();
+        rewritten.retain(|field, _| known.contains(&field.as_str()));
+        let rewritten = serde_json::to_string(&rewritten).unwrap();
+        assert!(!rewritten.contains(sign_in));
+        write_private(&on_one.descriptor, rewritten.as_bytes()).unwrap();
+        assert_eq!(ended(2, on(one, sign_in)), 0, "a healthy tab was ended");
+        assert_eq!(instance_of(2), Some(Some(one.to_string())));
 
         // Every other combination, and only that pane's host.
-        for (running, wanted) in [(None, Some(one)), (Some(one), None), (Some(one), Some(two))] {
+        for (running, wanted) in [
+            (None, on(one, "A")),
+            (on(one, "A"), None),
+            (on(one, "A"), on(two, "A")),
+            // A signed out and B signed in before the project started.
+            (on(one, "A"), on(one, "B")),
+        ] {
             host(3, running);
-            assert_eq!(end_hosts_on_another_login(project, 3, wanted).unwrap(), 1);
-            assert_eq!(login_of(3), None, "{running:?} for {wanted:?}");
+            assert_eq!(ended(3, wanted), 1);
+            assert_eq!(instance_of(3), None);
         }
-        host(3, Some(one));
+        host(3, on(one, "A"));
         assert_eq!(end_pane_hosts(project, 3).unwrap(), 1);
-        assert_eq!(login_of(3), None);
-        assert!(login_of(1).is_some() && login_of(2).is_some());
+        assert_eq!(instance_of(3), None);
+        assert!(instance_of(1).is_some() && instance_of(2).is_some());
 
         match prev {
             Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),

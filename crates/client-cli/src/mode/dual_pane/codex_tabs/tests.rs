@@ -468,6 +468,10 @@ fn a_tab_whose_instance_cannot_be_used_starts_nowhere() {
 /// it signals nothing.
 fn pane_host_on(project_id: Uuid, pane_id: u32, codex_instance: Option<&str>) -> PathBuf {
     let runtime_id = Uuid::new_v4();
+    let login = codex_instance.map(|instance| crate::pane_host::CodexLogin {
+        instance,
+        sign_in: "one sign-in",
+    });
     let paths = crate::pane_host::runtime_paths(project_id, pane_id, runtime_id).unwrap();
     let descriptor = crate::pane_host::RuntimeDescriptor {
         protocol_version: crate::pane_host::HOST_PROTOCOL_VERSION,
@@ -478,11 +482,11 @@ fn pane_host_on(project_id: Uuid, pane_id: u32, codex_instance: Option<&str>) ->
         owner_uid: unsafe { libc::getuid() },
         controller_generation: 1,
         controller_id: None,
-        session_name: format!("ph_{pane_id}_codex_tabs_test"),
+        session_name: crate::pane_host::host_session_name(pane_id, runtime_id, login),
         socket_path: paths.socket.clone(),
         credential_path: paths.credential.clone(),
         created_at_unix_ms: 0,
-        codex_instance: codex_instance.map(ToString::to_string),
+        codex_instance: None,
     };
     crate::pane_host::write_private(
         &paths.descriptor,
@@ -1553,4 +1557,82 @@ impl Drop for StopAtEnd<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+/// The same against the module that keeps the instances, without a stand-in
+/// between: a tab starts on the instance's home, a sign-out ends it and waits
+/// for it, and nothing starts until someone signs in again.
+#[test]
+fn a_tab_follows_the_module_that_keeps_the_instances() {
+    use crate::codex_instances::testing::TestInstance;
+    on_a_test_machine(|root| {
+        let codex = StandInCodex::new(root);
+        let instance = TestInstance::signed_in();
+        let terminals = Terminals::new(root);
+        terminals
+            .start(1, &codex, Some(&instance.id), None)
+            .unwrap();
+        terminals.start(2, &codex, None, None).unwrap();
+        let homes = [codex.wait_for(0).home, codex.wait_for(1).home];
+        assert!(homes.contains(&instance.paths.home.display().to_string()));
+        assert!(homes.contains(&"unset".to_string()));
+        assert_eq!(instance.running_tabs(), 1);
+        assert_eq!(
+            codex_home(Some(&instance.id)),
+            Some(CodexHome::at(&instance.paths.home))
+        );
+
+        let (server_tx, mut frames) = tokio_mpsc::channel(64);
+        let tabs = [(1, Some(instance.id.as_str())), (2, None)];
+        let events = crate::codex_instances::subscribe();
+        let followed = Followed::start(&terminals, &tabs, events, server_tx);
+        instance.sign_out();
+        assert!(within(Duration::from_secs(12), || {
+            instance.running_tabs() == 0
+        }));
+        assert_eq!(terminals.running(), [2]);
+        let ended = exits(&followed.reported(&mut frames, SOON));
+        assert_eq!(ended.len(), 1);
+        assert_eq!((ended[0].0, ended[0].2.as_str()), (1, SIGNED_OUT_STATUS));
+        followed.stop();
+
+        let refused = |status: &str| {
+            let error = terminals
+                .start(1, &codex, Some(&instance.id), None)
+                .unwrap_err();
+            assert_eq!(crate::launch_status::status_text(&error), status);
+            assert_eq!(terminals.running(), [2]);
+        };
+        refused(SIGNED_OUT_STATUS);
+        instance.sign_in();
+        terminals
+            .start(1, &codex, Some(&instance.id), None)
+            .unwrap();
+        assert_eq!(
+            codex.wait_for(2).home,
+            instance.paths.home.display().to_string()
+        );
+        instance.delete();
+        refused(MISSING_STATUS);
+        assert_eq!(codex.launches(), 3);
+    });
+}
+
+/// A pane host is adopted only by a tab on the sign-in it was started under,
+/// so a tab has to carry the one it was let onto.
+#[test]
+fn a_tab_carries_the_sign_in_it_was_let_onto() {
+    use crate::codex_instances::testing::TestInstance;
+    let instance = TestInstance::signed_in();
+    let (project, panes) = (Uuid::new_v4(), TerminalPanes::default());
+    let sign_in_now = || {
+        let (_, tab) = begin(&instance.id, project, 1, &panes).unwrap();
+        assert_eq!(tab.login().instance, instance.id);
+        tab.login().sign_in.to_string()
+    };
+    let first = sign_in_now();
+    assert_eq!(sign_in_now(), first);
+    instance.sign_out();
+    instance.sign_in();
+    assert_ne!(sign_in_now(), first);
 }
