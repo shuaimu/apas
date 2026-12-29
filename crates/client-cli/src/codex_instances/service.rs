@@ -351,6 +351,9 @@ impl Service {
         }
         self.state().in_charge = true;
         self.load();
+        if let Err(why) = &self.state().storage {
+            tracing::warn!(?why, "this machine cannot keep Codex instances");
+        }
         tokio::spawn(self.clone().answer_requests(received));
         tokio::spawn(self.clone().keep_looking());
     }
@@ -381,12 +384,6 @@ impl Service {
             Err(unavailable) => (Err(unavailable), Vec::new()),
         };
         let mut state = self.state();
-        if in_charge && state.storage != storage {
-            match &storage {
-                Ok(_) => tracing::info!("this machine can keep Codex instances"),
-                Err(why) => tracing::warn!(?why, "this machine cannot keep Codex instances"),
-            }
-        }
         state.storage = storage;
         let mut known: HashMap<String, Entry> = state
             .entries
@@ -1262,6 +1259,9 @@ impl Service {
             // The machine may have been set up meanwhile, as the reason asks.
             let service = self.clone();
             blocking(move || service.load()).await;
+            if self.state().storage.is_ok() {
+                tracing::info!("this machine can keep Codex instances now");
+            }
         }
         struct Target {
             id: String,

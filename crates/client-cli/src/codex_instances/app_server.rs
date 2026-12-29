@@ -11,6 +11,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,6 +26,8 @@ use super::CodexInstancePaths;
 
 /// Codex's text shown to the person is cut to this many characters.
 const TEXT_MAX_CHARS: usize = 200;
+/// How often a silent Codex is looked at, whether it still runs.
+const EXIT_CHECK: Duration = Duration::from_millis(500);
 
 /// What the environment of a process on an instance has. A token in the
 /// daemon's own environment would replace the instance's login; Codex counts an
@@ -40,9 +43,14 @@ fn instance_env(paths: &CodexInstancePaths) -> [(&'static str, &OsStr); 4] {
 
 /// The program a Codex tab would run on this machine: the configured one, or
 /// its verified host-local copy. Blocking.
+#[cfg(not(test))]
 pub(super) fn installed_program() -> Option<PathBuf> {
     let config = crate::config::Config::load().unwrap_or_default();
-    let configured = config.local.codex_path.as_str();
+    program_at(&config.local.codex_path)
+}
+
+/// No test may pass a bare name: it would find this user's own Codex.
+fn program_at(configured: &str) -> Option<PathBuf> {
     let source = if configured.contains('/') {
         PathBuf::from(configured)
     } else {
@@ -124,39 +132,39 @@ impl Processes {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn start(self: &Arc<Self>, command: &mut Command) -> Result<(Child, Group), CodexError> {
+    async fn start(self: &Arc<Self>, command: &mut Command) -> Result<(Child, Group), CodexError> {
+        command.process_group(0);
+        let mut attempt = 0;
+        loop {
+            match self.try_start(command) {
+                // A program that was just installed can be "busy" for a moment,
+                // while another thread's fork still holds it open.
+                Err(ErrorKind::ExecutableFileBusy) if attempt < 10 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(ErrorKind::Interrupted) => return Err(CodexError::Ended),
+                Err(kind) => {
+                    tracing::warn!(%kind, "could not start Codex");
+                    return Err(CodexError::NoProgram);
+                }
+                Ok(started) => return Ok(started),
+            }
+        }
+    }
+
+    /// `Interrupted` while there is a [`Hold`].
+    fn try_start(self: &Arc<Self>, command: &mut Command) -> Result<(Child, Group), ErrorKind> {
         // Started under the lock, so that `end_all` cannot miss one.
         let mut groups = self.groups();
         if groups.holds > 0 {
-            return Err(CodexError::Ended);
+            return Err(ErrorKind::Interrupted);
         }
-        let mut attempt = 0;
-        let child = loop {
-            match command.process_group(0).kill_on_drop(true).spawn() {
-                Ok(child) => break child,
-                // A program that was just installed can be "busy" for a moment,
-                // while another thread's fork still holds it open.
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 =>
-                {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => {
-                    tracing::warn!(kind = %error.kind(), "could not start Codex");
-                    return Err(CodexError::NoProgram);
-                }
-            }
-        };
-        let pid = child.id().ok_or(CodexError::Ended)? as i32;
+        let child = command.spawn().map_err(|error| error.kind())?;
+        let pid = child.id().ok_or(ErrorKind::Other)? as i32;
         groups.running.insert(pid);
-        Ok((
-            child,
-            Group {
-                processes: self.clone(),
-                pid,
-            },
-        ))
+        let processes = self.clone();
+        Ok((child, Group { processes, pid }))
     }
 
     fn end(&self, pid: i32) {
@@ -281,7 +289,7 @@ impl AppServer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let (mut child, group) = processes.start(&mut command)?;
+        let (mut child, group) = processes.start(&mut command).await?;
         let stdin = child.stdin.take().ok_or(CodexError::Ended)?;
         let stdout = child.stdout.take().ok_or(CodexError::Ended)?;
         let mut server = Self {
@@ -423,15 +431,20 @@ impl AppServer {
     }
 
     async fn receive(&mut self) -> Result<Value, CodexError> {
+        // Something that Codex started can hold its output open after it, so
+        // the end of the output alone does not tell.
+        let mut exited = false;
         loop {
-            match self.stdout.next_line().await {
-                Ok(Some(line)) => {
+            match tokio::time::timeout(EXIT_CHECK, self.stdout.next_line()).await {
+                Ok(Ok(Some(line))) => {
                     // Anything else on the output is not a message.
                     if let Ok(message @ Value::Object(_)) = serde_json::from_str(&line) {
                         return Ok(message);
                     }
                 }
-                Ok(None) | Err(_) => return Err(CodexError::Ended),
+                Ok(Ok(None) | Err(_)) => return Err(CodexError::Ended),
+                Err(_) if exited => return Err(CodexError::Ended),
+                Err(_) => exited = has_exited(self.group.pid),
             }
         }
     }
@@ -508,7 +521,7 @@ pub(super) async fn stop_background_server(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let (child, group) = processes.start(&mut command)?;
+    let (child, group) = processes.start(&mut command).await?;
     finish(child, group, limit).await;
     if has_background_server(&paths.home) {
         return Err(CodexError::NoAnswer);
@@ -518,7 +531,22 @@ pub(super) async fn stop_background_server(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
+
+    #[test]
+    fn a_configured_program_is_used_only_when_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("my-codex");
+        let configured = program.to_str().unwrap();
+        assert_eq!(program_at(configured), None);
+        // A script runs from where it is; only a native program is copied.
+        std::fs::write(&program, "#!/bin/sh\nexit 0 # no native program\n").unwrap();
+        assert_eq!(program_at(configured), None, "not executable");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(program_at(configured), Some(program.clone()));
+    }
 
     #[test]
     fn text_from_codex_is_cut_and_has_no_control_characters() {

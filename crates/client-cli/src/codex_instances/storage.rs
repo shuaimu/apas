@@ -111,6 +111,7 @@ pub(super) struct Storage {
 
 impl Storage {
     /// This user's root on this machine.
+    #[cfg(not(test))]
     pub fn for_this_machine() -> Result<Self, Unavailable> {
         // A run with a configuration directory of its own must not touch this
         // user's real state, and least of all sign its logins out because
