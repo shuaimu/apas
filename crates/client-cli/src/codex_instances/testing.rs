@@ -129,6 +129,8 @@ pub(crate) const EMAIL: &str = "person@example.com";
 /// - `stubborn` does not end when its input is closed,
 /// - `keeps-login` answers a log-out and leaves the file,
 /// - `no-account`, `old-account`, `sees-nothing` do not say whose login it is,
+/// - `other-provider` sees no login and needs none,
+/// - `hesitates` sees no login, and says so once the file `go` exists,
 /// - `only-mine` says it only of a login that it stored itself,
 /// - `api-key` has another kind of login,
 /// - `refreshes` stores the login again whenever it is asked that,
@@ -198,6 +200,10 @@ while IFS= read -r line; do
         no-account:account/read) refuse -32600 'the login could not be read' ;;
         old-account:account/read) refuse -32601 'Method not found' ;;
         sees-nothing:account/read) answer '{"account":null,"requiresOpenaiAuth":true}' ;;
+        other-provider:account/read) answer '{"account":null,"requiresOpenaiAuth":false}' ;;
+        hesitates:account/read)
+            while [ ! -e "$ctl/go" ]; do sleep 0.02; done
+            answer '{"account":null,"requiresOpenaiAuth":true}' ;;
         api-key:account/read) answer '{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}' ;;
         *:account/read)
             [ $mode = refreshes ] && store

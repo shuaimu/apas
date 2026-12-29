@@ -169,7 +169,7 @@ APAS SHALL read a tab's conversation from its own instance's Codex home, and SHA
 - **THEN** its tabs are shown as limited and Default tabs are not
 
 ### Requirement: Signing out ends the instance's use on the machine
-Signing out SHALL stop new tabs on the instance, end its running tabs in every project on that machine, ask Codex to log out, and make sure the stored login is gone, in that order. The tabs and their history SHALL remain. The confirmation SHALL name the number of running tabs. If the stored login cannot be removed, APAS SHALL say so and SHALL NOT show the instance as signed out. Once a sign-out is accepted it SHALL be finished also if the machine's daemon ends before it is done, and no tab SHALL start on the instance meanwhile. The same SHALL hold for a delete.
+Signing out SHALL stop new tabs on the instance, end its running tabs in every project on that machine, ask Codex to log out, and make sure the stored login is gone, in that order. The tabs and their history SHALL remain. The confirmation SHALL name the number of running tabs. If the stored login cannot be removed, APAS SHALL say so and SHALL NOT show the instance as signed out. Once a sign-out is accepted it SHALL be finished also if the machine's daemon ends before it is done, and no tab SHALL start on the instance meanwhile. The same SHALL hold for a delete. A login that Codex itself logged out SHALL be signed out in the same way, so a logout in one tab ends the others. That SHALL need a proof: the login's file does not exist in several checks in a row, and Codex says that nobody is signed in.
 
 #### Scenario: Tabs are running
 - **WHEN** a permitted person confirms signing out an instance with two running tabs
@@ -180,8 +180,21 @@ Signing out SHALL stop new tabs on the instance, end its running tabs in every p
 - **WHEN** the daemon is replaced or fails after a sign-out was accepted and before the login is gone
 - **THEN** the next daemon starts no tab on the instance and removes the login
 
+#### Scenario: Somebody logs out inside a tab
+- **WHEN** Codex's own `/logout` in one tab removes the login of an instance that other tabs use
+- **THEN** every tab on the instance ends with the same status as after a sign-out through APAS, within about half a minute
+- **AND** the person is no longer shown, and the login can come back only by a sign-in through APAS
+
+#### Scenario: The login's file is missing or unreadable for another reason
+- **WHEN** Codex renews the login, its file is empty or unreadable, its directory cannot be reached, or Codex does not say that nobody is signed in
+- **THEN** no tab ends, and the person who signed in stays
+
+#### Scenario: Access ends after a logout inside a tab
+- **WHEN** a person loses access right after their login disappeared, while another tab still runs on it
+- **THEN** that tab ends too, and none starts
+
 #### Scenario: Something that still runs stores the login again
-- **WHEN** a login appears on an instance after a sign-out through APAS, and nobody signed in to it through APAS since
+- **WHEN** a login appears on an instance after a sign-out, and nobody signed in to it through APAS since
 - **THEN** no tab starts on it, it is not shown as signed in, and it is removed, also after the daemon was replaced
 
 #### Scenario: The earlier login is stored over a new one

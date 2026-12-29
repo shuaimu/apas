@@ -108,8 +108,7 @@ pub(super) struct Record {
     /// there, or this is absent, that question is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_file: Option<LoginFile>,
-    /// The last login was signed out through APAS, and nobody signed in
-    /// through APAS since. A login that appears now was written back by
+    /// The last login was signed out, and nobody signed in through APAS since. A login that appears now was written back by
     /// something that still runs: it is not used, and it is removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
@@ -158,7 +157,7 @@ impl Record {
             || self.login_file.is_some()
     }
 
-    /// The login was signed out through APAS, which is final.
+    /// The login was signed out, which is final.
     pub fn sign_out(&mut self) {
         let mark = self.account.as_ref().and_then(|known| self.mark(known));
         if let Some(mark) = mark.filter(|mark| !self.signed_out_accounts.contains(mark)) {

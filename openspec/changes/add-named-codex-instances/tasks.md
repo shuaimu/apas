@@ -51,6 +51,7 @@ If a part needs a change in another part's file, ask that part's agent for it.
 - [x] 3.9 Tests with a stand-in `codex` script: a sign-in that succeeds, fails, expires, is cancelled, returns a foreign link, or meets a Codex without the method; sign-out with a tab that ends late; a login that Codex leaves behind and one that cannot be removed; a network home refused; a symlinked or open directory refused; a daemon restart during a sign-in; no code or token in the captured log
 - [x] 3.10 After the review: an accepted sign-out or delete survives the daemon and has limits; one root per machine; a list that cannot be read; a login replaced in its place; a directory opened to others; no instance's login in a daemon started from its tab; an accepted change is reported before it is answered
 - [x] 3.11 After the second review and the end-to-end test: no answer from Codex is no other login; a sign-out through APAS is final, for a deleted instance too; a sign-in after one is checked against the earlier login
+- [x] 3.12 A login that disappears is a sign-out, once Codex says so: `/logout` in one tab ends the others, and a renewed, unreadable or briefly missing login ends nothing
 
 ## 4. CLI: tabs on an instance
 

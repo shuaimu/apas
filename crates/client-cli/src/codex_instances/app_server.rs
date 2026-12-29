@@ -398,9 +398,7 @@ impl AppServer {
     /// login, such as an API key. That Codex sees no login at all is an error:
     /// it says nothing about the one that is there.
     pub async fn account(&mut self) -> Result<Option<CodexAccountLabel>, CodexError> {
-        let answer = self
-            .call("account/read", Some(json!({"refreshToken": false})))
-            .await?;
+        let answer = self.read_account().await?;
         let account = &answer["account"];
         if !account.is_object() {
             return Err(CodexError::Refused(String::new()));
@@ -419,6 +417,21 @@ impl AppServer {
             email: text("email"),
             plan: text("planType").filter(|plan| plan != "unknown"),
         }))
+    }
+
+    /// Whether Codex says that nobody is signed in. It says the same of a login
+    /// file that is empty or that it cannot read, so this proves something only
+    /// when there is no file. With a model provider that needs no OpenAI login
+    /// it proves nothing.
+    pub async fn nobody_is_signed_in(&mut self) -> Result<bool, CodexError> {
+        let answer = self.read_account().await?;
+        let nobody = answer.get("account").is_some_and(Value::is_null);
+        Ok(nobody && answer["requiresOpenaiAuth"] == json!(true))
+    }
+
+    async fn read_account(&mut self) -> Result<Value, CodexError> {
+        self.call("account/read", Some(json!({"refreshToken": false})))
+            .await
     }
 
     /// Remove the stored login. Codex also asks OpenAI to revoke its tokens,
