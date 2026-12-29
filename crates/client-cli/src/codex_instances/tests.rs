@@ -1121,6 +1121,12 @@ async fn a_login_that_codex_leaves_behind_is_removed() {
     assert!(stopped.is_some() && stopped < logged_out, "{calls:?}");
 
     // And with no Codex to ask at all.
+    let id = lab
+        .ask(Action::Add {
+            name: "Another".into(),
+        })
+        .await
+        .unwrap();
     fs::remove_file(lab.codex.path("codex")).unwrap();
     fs::write(lab.auth_file(&id), "{}").unwrap();
     lab.until(&id, |report| report.state == SignInState::SignedIn)
@@ -1193,7 +1199,7 @@ async fn a_deleted_instance_is_gone_with_its_directory() {
             status: MISSING_STATUS,
         }
     );
-    assert!(!lab.codex.root().join(&id).exists());
+    assert!(!lab.codex.root().join(&id).is_dir());
     assert_eq!(lab.codex.calls().last().unwrap(), "account/logout");
     assert_eq!(
         lab.service
@@ -1202,6 +1208,10 @@ async fn a_deleted_instance_is_gone_with_its_directory() {
         MISSING_STATUS
     );
     assert_eq!(lab.service.paths(&id), None);
+    eventually("the list", || {
+        (!list_of(&lab.codex).contains(&id)).then_some(())
+    })
+    .await;
     assert!(lab.codex.service().report().instances.is_empty());
     // The name is free again.
     lab.add().await;
@@ -1238,14 +1248,15 @@ async fn a_deletion_ends_a_sign_in_and_outlasts_a_late_tab() {
         lab.service.report().instances.is_empty().then_some(())
     })
     .await;
-    // Its Codex writes to the directory that is gone.
+    // Its Codex cannot write to the directory that is gone.
+    let place = lab.codex.root().join(&id);
+    fs::create_dir_all(&found.home).unwrap_err();
+    // Should it have been quicker, that is removed.
+    fs::remove_file(&place).unwrap();
     fs::create_dir_all(&found.home).unwrap();
     fs::write(found.home.join("auth.json"), "{}").unwrap();
     drop(lease);
-    eventually("the rest to be removed", || {
-        (!lab.codex.root().join(&id).exists()).then_some(())
-    })
-    .await;
+    eventually("the rest to be removed", || place.is_file().then_some(())).await;
     lab.finish().await;
 }
 
@@ -1327,7 +1338,7 @@ fn the_next_daemon_finishes(codex: &StandIn, id: &str, status: &str) {
         let report = service.report().instances;
         if status == MISSING_STATUS {
             assert!(report.is_empty());
-            assert!(!codex.root().join(id).exists());
+            assert!(!codex.root().join(id).is_dir());
             assert!(!list_of(codex).contains(id));
         } else {
             assert_eq!(report[0].state, SignInState::SignedOut);
@@ -1376,6 +1387,10 @@ fn an_accepted_sign_out_or_deletion_survives_the_daemon() {
             report.is_empty() || report[0].state == SignInState::SignedOut
         });
         let instance = codex.root().join(&id);
+        if instance.is_file() {
+            // As if it had been quicker than what is put in its way.
+            fs::remove_file(&instance).unwrap();
+        }
         fs::create_dir_all(instance.join("home")).unwrap();
         fs::write(instance.join("home/auth.json"), "{}").unwrap();
         the_next_daemon_finishes(&codex, &id, status);
@@ -1400,7 +1415,11 @@ fn a_codex_that_ends_after_the_daemon_does_not_bring_the_login_back() {
             "http://127.0.0.1:9/",
         );
         eventually("the sign-out", || (!login.exists()).then_some(())).await;
+        let removed = Instant::now();
         tokio::time::sleep(settle / 4).await;
+        let list = list_of(&codex);
+        // So a sign-in waits for it too.
+        assert!(removed.elapsed() > settle / 2 || list.contains("closing"));
         fs::write(&login, "{}").unwrap();
         eventually("the end of it", || {
             assert!(!service.is_usable(&id), "a tab can start on it");
@@ -1497,7 +1516,7 @@ async fn a_deletion_that_the_list_does_not_take_is_still_one() {
         instances.is_empty().then_some(())
     })
     .await;
-    assert!(!root.join(&id).exists());
+    assert!(!root.join(&id).is_dir());
     let gone = lab.service.begin_launch(&id, Uuid::new_v4(), 1);
     assert_eq!(gone.unwrap_err(), MISSING_STATUS);
 
@@ -1819,7 +1838,7 @@ async fn a_codex_that_refreshes_when_asked_is_not_asked_for_ever() {
 /// second one out.
 #[tokio::test]
 async fn another_login_in_the_same_place_is_not_that_persons() {
-    for (mode, email) in [("ok", Some(OTHER_EMAIL)), ("no-account", None)] {
+    for (mode, email) in [("ok", Some(OTHER_EMAIL)), ("api-key", None)] {
         for daemon_runs in [true, false] {
             let lab = Lab::new("ok");
             let id = lab.add_signed_in().await;
@@ -1857,7 +1876,7 @@ async fn another_login_in_the_same_place_is_not_that_persons() {
             // That is settled, here and for the next daemon.
             some_checks().await;
             let asked_since = times_asked_whose(&lab) - asked;
-            assert_eq!(asked_since, if email.is_some() { 1 } else { 3 });
+            assert_eq!(asked_since, 1);
             assert_eq!(sign_in_of(&service, &id), now);
             service.stop().await;
             let next = lab.codex.service();
@@ -1868,6 +1887,510 @@ async fn another_login_in_the_same_place_is_not_that_persons() {
             lab.finish().await;
         }
     }
+}
+
+/// Codex refreshed the login, and cannot say whose it is just now: it is being
+/// updated, is too old, hangs. That is no other login.
+#[tokio::test]
+async fn no_answer_is_not_another_login() {
+    let ways = [
+        "no-account",
+        "old-account",
+        "sees-nothing",
+        "silent-account",
+        "no program",
+    ];
+    for way in ways {
+        let quick = || Timings {
+            // As long as a sign-in on a loaded machine takes, except for the
+            // way that is about this.
+            answer: match way {
+                "silent-account" => Duration::from_millis(500),
+                _ => timings().answer,
+            },
+            ..timings()
+        };
+        let lab = Lab::new("ok");
+        let id = lab.add_signed_in().await;
+        lab.until_sign_in_ended(&id).await;
+        let (was, sign_in) = (lab.report(&id), sign_in_of(&lab.service, &id));
+        lab.service.stop().await;
+
+        let program = lab.codex.path("codex");
+        let breaks = || match way {
+            "no program" => fs::rename(&program, lab.codex.path("aside")).unwrap(),
+            mode => lab.codex.set_mode(mode),
+        };
+        let works = || match way {
+            "no program" => fs::rename(lab.codex.path("aside"), &program).unwrap(),
+            _ => lab.codex.set_mode("ok"),
+        };
+        let nothing_changes = |service: &Service, times: usize| {
+            let (service, id, sign_in, was) =
+                (service.clone(), id.clone(), sign_in.clone(), was.clone());
+            let asked = times_asked_whose(&lab);
+            let lab = &lab;
+            async move {
+                eventually("Codex to be asked again and again", || {
+                    assert_eq!(service.report().instances, [was.clone()], "{way}");
+                    let more = times_asked_whose(lab) - asked;
+                    (way == "no program" || more >= times).then_some(())
+                })
+                .await;
+                some_checks().await;
+                assert_eq!(service.report().instances, [was], "{way}");
+                assert_eq!(sign_in_of(&service, &id), sign_in, "{way}");
+            }
+        };
+
+        let service = lab.codex.service_with(quick(), "http://127.0.0.1:9/");
+        breaks();
+        replace_login(&lab, &id);
+        nothing_changes(&service, 4).await;
+        service.stop().await;
+        // The next daemon knows that this is still to be asked.
+        let service = lab.codex.service_with(quick(), "http://127.0.0.1:9/");
+        nothing_changes(&service, 1).await;
+        works();
+        let asked = times_asked_whose(&lab);
+        eventually("Codex to be asked once more", || {
+            (times_asked_whose(&lab) > asked && !service.has_processes()).then_some(())
+        })
+        .await;
+        some_checks().await;
+        let settled = times_asked_whose(&lab);
+        some_checks().await;
+        some_checks().await;
+        assert_eq!(times_asked_whose(&lab), settled, "{way}: it is settled");
+        assert_eq!(service.report().instances, [was.clone()]);
+        assert_eq!(sign_in_of(&service, &id), sign_in);
+
+        // Now it was somebody else's login. That shows when Codex can say so.
+        breaks();
+        fs::write(lab.codex.path("email"), OTHER_EMAIL).unwrap();
+        replace_login(&lab, &id);
+        nothing_changes(&service, 2).await;
+        works();
+        let report = eventually("the person to be forgotten", || {
+            let report = service.report().instances.remove(0);
+            report.signed_in_by.is_none().then_some(report)
+        })
+        .await;
+        assert_eq!(report.state, SignInState::SignedIn);
+        let account = report.account.unwrap();
+        assert_eq!(account.email.as_deref(), Some(OTHER_EMAIL));
+        assert_ne!(sign_in_of(&service, &id), sign_in);
+        service.stop().await;
+        lab.finish().await;
+    }
+}
+
+/// Otherwise an account that Codex cannot name would start a process every
+/// five seconds for ever.
+#[tokio::test]
+async fn codex_is_asked_less_and_less_often() {
+    let real = Timings::default();
+    let mut wait = Duration::ZERO;
+    let waits = std::iter::from_fn(|| {
+        wait = real.next_wait(wait);
+        Some(wait.as_secs())
+    });
+    assert_eq!(waits.take(6).collect::<Vec<_>>(), [5, 10, 20, 40, 60, 60]);
+
+    let slower = Timings {
+        ask_rarely: Duration::from_secs(600),
+        ..timings()
+    };
+    let lab = Lab::with("ok", slower, "http://127.0.0.1:9/");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    lab.codex.set_mode("no-account");
+    let asked = times_asked_whose(&lab);
+    replace_login(&lab, &id);
+    // At 0, 50, 150, 350, 750 and 1550 milliseconds at the earliest.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let more = times_asked_whose(&lab) - asked;
+    assert!((1..=5).contains(&more), "{more} times");
+    lab.finish().await;
+}
+
+/// Nobody waits a minute for what can be asked now.
+#[tokio::test]
+async fn a_codex_that_answers_is_asked_what_was_left_open() {
+    let hours = Duration::from_secs(3600);
+    let patient = Timings {
+        ask_again: hours,
+        ask_rarely: hours,
+        ..timings()
+    };
+    let lab = Lab::with("ok", patient, "http://127.0.0.1:9/");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    let was = lab.report(&id);
+    let asked = times_asked_whose(&lab);
+    lab.codex.set_mode("no-account");
+    replace_login(&lab, &id);
+    eventually("Codex to be asked", || {
+        (times_asked_whose(&lab) > asked && !lab.service.has_processes()).then_some(())
+    })
+    .await;
+    some_checks().await;
+    assert_eq!(times_asked_whose(&lab), asked + 1);
+
+    // A sign-in elsewhere shows that Codex works again.
+    lab.codex.set_mode("ok");
+    let other = Action::Add {
+        name: "Another".into(),
+    };
+    let other = lab.ask(other).await.unwrap();
+    lab.start_sign_in(&other).await;
+    lab.until(&other, |report| report.account.is_some()).await;
+    eventually("both to be asked about", || {
+        (times_asked_whose(&lab) == asked + 3).then_some(())
+    })
+    .await;
+    assert_eq!(lab.report(&id), was);
+    lab.finish().await;
+}
+
+/// While nobody can say whose login it is, the person who is shown can end it,
+/// and so can the server for them.
+#[tokio::test]
+async fn a_login_that_codex_cannot_name_can_be_signed_out() {
+    for by_the_server in [false, true] {
+        let lab = Lab::new("ok");
+        let id = lab.add_signed_in().await;
+        lab.until_sign_in_ended(&id).await;
+        let asked = times_asked_whose(&lab);
+        lab.codex.set_mode("silent-account");
+        replace_login(&lab, &id);
+        eventually("Codex to be asked", || {
+            (times_asked_whose(&lab) > asked).then_some(())
+        })
+        .await;
+        assert_eq!(lab.report(&id).signed_in_by, Some(lab.person));
+        let person = (!by_the_server).then_some(lab.person);
+        lab.ask_as(person, sign_out(&id)).await.unwrap();
+        let report = lab
+            .until(&id, |report| report.state == SignInState::SignedOut)
+            .await;
+        assert_eq!(report.signed_in_by, None);
+        assert!(!lab.auth_file(&id).exists());
+        lab.finish().await;
+    }
+}
+
+// ---- After a sign-out -------------------------------------------------------
+
+/// A Codex of this instance that nobody saw end stores the login that it has
+/// in memory. Its home is made anew if need be, as Codex does.
+fn a_late_codex_stores(codex: &StandIn, id: &str, email: &str) -> std::io::Result<()> {
+    let home = codex.root().join(id).join("home");
+    fs::create_dir_all(&home)?;
+    let login = format!("{{\"email\":\"{email}\",\"tokens\":{{}}}}");
+    fs::write(home.join("auth.json"), login)
+}
+
+async fn signed_out(lab: &Lab, id: &str) {
+    lab.sign_out(id).await.unwrap();
+    eventually("the end of the sign-out", || {
+        let report = lab.report(id);
+        assert_eq!(report.failure, None);
+        let list = list_of(&lab.codex);
+        (list.contains("signed_out") && !list.contains("closing")).then_some(())
+    })
+    .await;
+    assert_eq!(lab.report(id).state, SignInState::SignedOut);
+}
+
+/// Nobody knows how long a Codex runs that nobody saw end.
+#[tokio::test]
+async fn a_sign_out_is_final() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    signed_out(&lab, &id).await;
+    let login = lab.auth_file(&id);
+    let asked = times_asked_whose(&lab);
+    let refused = |service: &Service| {
+        assert!(!service.is_usable(&id));
+        let refused = service.begin_launch(&id, Uuid::new_v4(), 1);
+        assert_eq!(refused.unwrap_err(), SIGNED_OUT_STATUS);
+    };
+    let is_removed = |service: Service| {
+        let (refused, login) = (&refused, &login);
+        async move {
+            eventually("it to be removed", || {
+                refused(&service);
+                let report = service.report().instances.remove(0);
+                assert_ne!(report.state, SignInState::SignedIn);
+                assert_eq!((report.account, report.signed_in_by), (None, None));
+                (!login.exists()).then_some(())
+            })
+            .await;
+        }
+    };
+    for _ in 0..2 {
+        a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+        is_removed(lab.service.clone()).await;
+    }
+    // One that writes all the time.
+    let writes = Arc::new(());
+    let writer = {
+        let (login, writes) = (login.clone(), Arc::downgrade(&writes));
+        std::thread::spawn(move || {
+            while writes.upgrade().is_some() {
+                let _ = fs::write(&login, "{}");
+            }
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        refused(&lab.service);
+        assert_eq!(lab.report(&id).state, SignInState::SignedOut);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(writes);
+    writer.join().unwrap();
+    // Also by the next daemon, and nothing that runs without one uses it.
+    lab.service.stop().await;
+    a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+    refused(&lab.codex.bystander());
+    let next = lab.codex.service();
+    is_removed(next.clone()).await;
+    // One that cannot be removed is not used either, and not called signed out.
+    fs::create_dir(&login).unwrap();
+    eventually("the state to be unknown", || {
+        refused(&next);
+        let report = next.report().instances.remove(0);
+        (report.state == SignInState::Unknown).then_some(())
+    })
+    .await;
+    fs::remove_dir(&login).unwrap();
+    eventually("it to be signed out", || {
+        let report = next.report().instances.remove(0);
+        (report.state == SignInState::SignedOut).then_some(())
+    })
+    .await;
+    assert_eq!(times_asked_whose(&lab), asked, "nobody asks whose it is");
+    next.stop().await;
+
+    // A sign-in through APAS ends it.
+    a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+    let lab = Lab {
+        service: lab.codex.service(),
+        ..lab
+    };
+    lab.start_sign_in(&id).await;
+    lab.until_sign_in_ended(&id).await;
+    let report = lab.report(&id);
+    assert_eq!(report.state, SignInState::SignedIn);
+    assert_eq!(report.signed_in_by, Some(lab.person));
+    assert!(report.account.is_some());
+    some_checks().await;
+    assert_eq!(lab.report(&id), report);
+    assert!(lab.service.is_usable(&id));
+    assert!(!list_of(&lab.codex).contains("signed_out"));
+    // One that is gone without APAS can come back without it, as before.
+    fs::remove_file(lab.auth_file(&id)).unwrap();
+    lab.until(&id, |report| report.state == SignInState::SignedOut)
+        .await;
+    fs::write(lab.auth_file(&id), "{}").unwrap();
+    lab.until(&id, |report| report.state == SignInState::SignedIn)
+        .await;
+    lab.finish().await;
+}
+
+/// Nobody looks at the place of a deleted instance any more.
+#[tokio::test]
+async fn a_deleted_instance_leaves_no_place_for_a_login() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    lab.ask(delete(&id)).await.unwrap();
+    let place = lab.codex.root().join(&id);
+    let nothing_there = || {
+        a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap_err();
+        assert_eq!(fs::read(&place).unwrap(), b"");
+        assert_eq!(mode_of(&place), 0o600);
+    };
+    eventually("the end of the deletion", || {
+        // It writes all the time.
+        let _ = a_late_codex_stores(&lab.codex, &id, EMAIL);
+        (!list_of(&lab.codex).contains(&id)).then_some(())
+    })
+    .await;
+    nothing_there();
+    some_checks().await;
+    lab.service.stop().await;
+    let next = lab.codex.service();
+    some_checks().await;
+    nothing_there();
+    assert_eq!(next.report().instances, []);
+    next.stop().await;
+    lab.finish().await;
+}
+
+/// The earlier login is stored between the new one and the look at it.
+#[tokio::test]
+async fn a_sign_in_does_not_end_with_the_earlier_login() {
+    let lab = Lab::new("ok");
+    let id = lab.add_signed_in().await;
+    lab.until_sign_in_ended(&id).await;
+    signed_out(&lab, &id).await;
+    // Before the new login is stored: that replaces it.
+    fs::write(lab.codex.path("email"), OTHER_EMAIL).unwrap();
+    fs::remove_file(lab.codex.path("approved")).unwrap();
+    lab.start_sign_in(&id).await;
+    lab.until(&id, |report| {
+        report
+            .pending
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.code.is_some())
+    })
+    .await;
+    a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+    some_checks().await;
+    assert!(!lab.service.is_usable(&id));
+    lab.codex.approve();
+    let report = lab.until_sign_in_ended(&id).await;
+    assert_eq!(report.state, SignInState::SignedIn);
+    let email = |report: &CodexInstanceReport| report.account.clone()?.email;
+    assert_eq!(email(&report).as_deref(), Some(OTHER_EMAIL));
+
+    // After it.
+    signed_out(&lab, &id).await;
+    lab.codex.set_mode("overwritten");
+    lab.start_sign_in(&id).await;
+    let report = lab
+        .until(&id, |report| {
+            assert_ne!(report.state, SignInState::SignedIn);
+            report.failure.is_some()
+        })
+        .await;
+    let failure = report.failure.unwrap();
+    assert_eq!(failure.requested_by, lab.person);
+    assert!(failure.message.contains("Sign in again."));
+    assert!(!lab.auth_file(&id).exists());
+    // The next one is not disturbed.
+    lab.codex.set_mode("ok");
+    lab.start_sign_in(&id).await;
+    let report = lab.until_sign_in_ended(&id).await;
+    assert_eq!(report.signed_in_by, Some(lab.person));
+    assert_eq!(email(&report).as_deref(), Some(OTHER_EMAIL));
+    lab.finish().await;
+}
+
+/// It is stored over the new login at any later time.
+#[tokio::test]
+async fn an_earlier_login_that_comes_back_is_signed_out_again() {
+    for daemon_runs in [true, false] {
+        let lab = Lab::new("ok");
+        let id = lab.add_signed_in().await;
+        lab.until_sign_in_ended(&id).await;
+        signed_out(&lab, &id).await;
+        // The list does not keep the email of who is gone.
+        assert!(!list_of(&lab.codex).contains(EMAIL));
+        fs::write(lab.codex.path("email"), OTHER_EMAIL).unwrap();
+        lab.start_sign_in(&id).await;
+        lab.until_sign_in_ended(&id).await;
+        let mut events = lab.service.subscribe();
+        let (_, tab) = lab.service.begin_launch(&id, Uuid::new_v4(), 7).unwrap();
+
+        if !daemon_runs {
+            drop(tab);
+            lab.service.stop().await;
+            a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+            let service = lab.codex.service();
+            eventually("the sign-out", || {
+                let report = service.report().instances.remove(0);
+                assert_ne!(report.account.and_then(|a| a.email).as_deref(), Some(EMAIL));
+                (report.state == SignInState::SignedOut).then_some(())
+            })
+            .await;
+            service.stop().await;
+            lab.finish().await;
+            continue;
+        }
+        a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+        let ended = eventually("the tab to be told", || events.try_recv().ok()).await;
+        let InstanceEvent::Ended { status, .. } = ended;
+        assert_eq!(status, SIGNED_OUT_STATUS);
+        drop(tab);
+        let report = lab
+            .until(&id, |report| report.state == SignInState::SignedOut)
+            .await;
+        assert_eq!(report.failure.unwrap().requested_by, lab.person);
+        assert!(!lab.auth_file(&id).exists());
+        eventually("the end of it", || {
+            (!list_of(&lab.codex).contains("closing")).then_some(())
+        })
+        .await;
+
+        // Whoever was signed out can sign in here again, and Codex can then
+        // refresh that login.
+        fs::remove_file(lab.codex.path("email")).unwrap();
+        lab.start_sign_in(&id).await;
+        let was = lab.until_sign_in_ended(&id).await;
+        assert_eq!(was.state, SignInState::SignedIn);
+        let asked = times_asked_whose(&lab);
+        a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+        eventually("Codex to be asked", || {
+            (times_asked_whose(&lab) > asked && !lab.service.has_processes()).then_some(())
+        })
+        .await;
+        some_checks().await;
+        assert_eq!(lab.report(&id), was);
+        lab.finish().await;
+    }
+}
+
+/// Nobody ever knew whose the first login was, and Codex could not read the
+/// second one back.
+#[tokio::test]
+async fn a_new_login_that_was_not_confirmed_can_still_turn_out_to_be_the_earlier_one() {
+    let lab = Lab::new("no-account");
+    let id = lab.add().await;
+    lab.codex.approve();
+    let signs_in = || async {
+        lab.start_sign_in(&id).await;
+        lab.until_sign_in_ended(&id).await
+    };
+    let report = signs_in().await;
+    assert_eq!(
+        (report.state, report.account),
+        (SignInState::SignedIn, None)
+    );
+    signed_out(&lab, &id).await;
+    fs::write(lab.codex.path("email"), OTHER_EMAIL).unwrap();
+    lab.codex.set_mode("only-mine");
+    signs_in().await;
+    let report = lab.until(&id, |report| report.account.is_some()).await;
+    assert_eq!(report.state, SignInState::SignedIn);
+    assert_eq!(report.signed_in_by, Some(lab.person));
+    assert_eq!(report.account.unwrap().email.as_deref(), Some(OTHER_EMAIL));
+    a_late_codex_stores(&lab.codex, &id, EMAIL).unwrap();
+    lab.codex.set_mode("ok");
+    lab.until(&id, |report| {
+        report.state == SignInState::SignedOut && report.failure.is_some()
+    })
+    .await;
+
+    eventually("the end of it", || {
+        (!list_of(&lab.codex).contains("closing")).then_some(())
+    })
+    .await;
+
+    // With no late one it is confirmed in the end.
+    lab.codex.set_mode("only-mine");
+    signs_in().await;
+    lab.codex.set_mode("ok");
+    eventually("the list to have the file", || {
+        list_of(&lab.codex).contains("login_file").then_some(())
+    })
+    .await;
+    assert_eq!(lab.report(&id).signed_in_by, Some(lab.person));
+    lab.finish().await;
 }
 
 /// A daemon that ends while it asks has no answer, which is not one.
@@ -1924,7 +2447,7 @@ async fn a_lease_says_which_sign_in_it_is_for() {
     lab.until(&id, |report| report.state == SignInState::SignedOut)
         .await;
     let list = || fs::read_to_string(lab.codex.root().join("instances.json")).unwrap();
-    assert!(!list().contains("sign_in\""), "{}", list());
+    eventually("the list", || (!list().contains("sign_in\"")).then_some(())).await;
     lab.start_sign_in(&id).await;
     lab.until(&id, |report| report.account.is_some()).await;
     assert_ne!(sign_in_of(&lab.service, &id), first);
@@ -2188,8 +2711,8 @@ async fn an_unchanged_report_is_repeated_so_that_the_server_can_ask_again() {
     link.repeated_after = Duration::from_millis(1500);
     assert!(link.report().is_none(), "not registered yet");
     link.registered(&negotiated());
-    assert_eq!(names(link.report()), [NAME]);
     let told = Instant::now();
+    assert_eq!(names(link.report()), [NAME]);
     assert!(link.report().is_none(), "it was told that");
     for times in 1..=2 {
         assert_eq!(names(Some(link.next().await)), [NAME]);

@@ -128,10 +128,16 @@ pub(crate) const EMAIL: &str = "person@example.com";
 /// - `silent-logout`, `silent-account`: only that is not answered,
 /// - `stubborn` does not end when its input is closed,
 /// - `keeps-login` answers a log-out and leaves the file,
-/// - `no-account` does not say whose login it is,
-/// - `refreshes` stores the login again whenever it is asked that.
+/// - `no-account`, `old-account`, `sees-nothing` do not say whose login it is,
+/// - `only-mine` says it only of a login that it stored itself,
+/// - `api-key` has another kind of login,
+/// - `refreshes` stores the login again whenever it is asked that,
+/// - `overwritten`: right after it stored the login, that of [`EMAIL`] is
+///   stored over it, as by a Codex that still ran with an earlier one.
 ///
-/// The login belongs to the person in the file `email`, or to [`EMAIL`].
+/// The login belongs to the person in the file `email`, or to [`EMAIL`]. Like
+/// the real one, a process that stored a login answers from its memory, and
+/// another one from what the file says, if it says it.
 /// It always starts a second process that would outlive it.
 const CODEX: &str = r#"#!/bin/sh
 ctl='@CTL@'
@@ -149,12 +155,15 @@ fi
 answer() { printf '{"id":%s,"result":%s}\n' "$id" "$1"; }
 refuse() { printf '{"id":%s,"error":{"code":%s,"message":"%s"}}\n' "$id" "$1" "$2"; }
 completed() { printf '{"method":"account/login/completed","params":{"loginId":"login-1","success":%s,"error":%s}}\n' "$1" "$2"; }
-store() { echo '{"tokens":{"access_token":"secret-access-token","refresh_token":"secret-refresh-token","account_id":"account-1"}}' > "$CODEX_HOME/auth.json"; }
+person() { cat "$ctl/email" 2> /dev/null || echo person@example.com; }
+login_of() { echo '{"email":"'"$1"'","tokens":{"access_token":"secret-access-token","refresh_token":"secret-refresh-token","account_id":"account-1"}}' > "$CODEX_HOME/auth.json"; }
+store() { person > "$ctl/mine.$$"; login_of "$(person)"; }
 approval() {
     while [ ! -e "$ctl/approved" ]; do sleep 0.02; done
     case $mode in
         refuses) completed false '"code WXYZ-12345 \u001b[31mturned down\r\nby policy"' ;;
         not-stored) completed true null ;;
+        overwritten) store; login_of person@example.com; completed true null ;;
         *) store; completed true null ;;
     esac
 }
@@ -187,10 +196,16 @@ while IFS= read -r line; do
             completed false '"Login was not completed"' ;;
         silent-account:account/read) ;;
         no-account:account/read) refuse -32600 'the login could not be read' ;;
+        old-account:account/read) refuse -32601 'Method not found' ;;
+        sees-nothing:account/read) answer '{"account":null,"requiresOpenaiAuth":true}' ;;
+        api-key:account/read) answer '{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}' ;;
         *:account/read)
             [ $mode = refreshes ] && store
-            if [ -e "$CODEX_HOME/auth.json" ]; then
-                email=$(cat "$ctl/email" 2> /dev/null || echo person@example.com)
+            if [ $mode = only-mine ] && [ ! -e "$ctl/mine.$$" ]; then
+                refuse -32600 'the login could not be read'
+            elif [ -e "$CODEX_HOME/auth.json" ]; then
+                email=$(cat "$ctl/mine.$$" 2> /dev/null || sed -n 's/.*"email":"\([^"]*\)".*/\1/p' "$CODEX_HOME/auth.json")
+                [ "$email" ] || email=$(person)
                 answer '{"account":{"type":"chatgpt","email":"'"$email"'","planType":"pro"},"requiresOpenaiAuth":true}'
             else
                 answer '{"account":null,"requiresOpenaiAuth":true}'
@@ -216,6 +231,8 @@ pub(super) fn timings() -> Timings {
         remind: Duration::from_millis(50),
         check: Duration::from_millis(50),
         retry: Duration::from_secs(900),
+        ask_again: Duration::from_millis(50),
+        ask_rarely: Duration::from_millis(400),
     }
 }
 

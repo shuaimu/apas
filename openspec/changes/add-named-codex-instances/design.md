@@ -51,12 +51,16 @@ The word "instance" already has a meaning in APAS: a *project instance* is one m
                                    signed_in_at, account {email, plan},
                                    sign_in (a random text per login),
                                    login_file (inode, size and times of auth.json),
-                                   closing (an accepted sign-out or delete)
+                                   closing (an accepted sign-out or delete),
+                                   signed_out (no sign-in through APAS since the
+                                   last sign-out through it),
+                                   signed_out_accounts (hashes, not emails)
   instances.lock            0600   held while the list changes
   <id>/                     0700   12 lowercase hex characters, random
     home/                   0700   CODEX_HOME: config.toml, auth.json, sessions/ ...
     sqlite/                 0700   CODEX_SQLITE_HOME
     usage.json              0600   the last usage limits
+  <id>                      0600   an empty file, where a deleted instance was
 ```
 
 `<root>` is the first of these that qualifies:
@@ -277,9 +281,11 @@ The code lives in memory only. It is never in a file or a log. A daemon that res
 
 Structured messages were chosen over reading the text of `codex login --device-auth`, which is written for people and can change with any release.
 
-**The state is "a login is stored".** The daemon checks every 5 seconds whether `auth.json` exists. It does not open it for this. If the file disappears, the instance is signed out. If one appears that APAS did not create, the person is unknown and the label is read again.
+**The state is "a login is stored".** The daemon checks every 5 seconds whether `auth.json` exists. It does not open it for this. If the file disappears, the instance is signed out. If one appears that APAS did not create, the person is unknown and the label is read again. After a sign-out through APAS that is different: see "A sign-out through APAS is final".
 
-**A login can be replaced in its place**, by `codex login` or `/logout` and a new login inside a tab. The first person's name must not stay on it: losing access would sign the second person out. The daemon sees that the file is another one from its inode, size and times, without opening it. Codex itself also writes it again, whenever it refreshes the tokens, so the daemon then asks a private Codex whose login it is. The same email is the same login: the person and `sign_in` stay. Another email, or no answer in three attempts, makes the person unknown and gives the login a new `sign_in`. Until there is an answer the person stays. Two logins of one email in different workspaces look the same.
+**A login can be replaced in its place**, by `codex login` or `/logout` and a new login inside a tab. The first person's name must not stay on it: losing access would sign the second person out. The daemon sees that the file is another one from its inode, size and times, without opening it. Codex itself also writes it again, whenever it refreshes the tokens, so the daemon then asks a private Codex whose login it is. The same email is the same login: the person and `sign_in` stay. Another email, or another kind of login such as an API key, makes the person unknown and gives the login a new `sign_in`. Two logins of one email in different workspaces look the same.
+
+**No answer is not another login.** Codex may be in the middle of an update, too old for the question, hang, or see no login. Then nothing changes: the person, the label and `sign_in` stay, the person can sign out and loses the login with their access, and running tabs stay healthy. The question stays open, also for the next daemon, because `login_file` in the list is still the earlier file. Codex is asked again after 5, 10, 20, 40 and then every 60 seconds, and at the next check when it answered for another instance of the machine. The price: if it was in fact another person's login, it is shown with the first person's name until Codex answers, the limits may already be its own, and it ends when the first person signs out or loses access. Once Codex works again that lasts about a minute at most, plus the time Codex takes to answer. If Codex never named the account of a login, its first answer is taken as that login's account, also if the file changed meanwhile, because there is nothing to compare it with.
 
 A login that OpenAI has expired still reads as signed in; Codex says so in the tab, and signing out and in again fixes it.
 
@@ -294,11 +300,21 @@ A login that OpenAI has expired still reads as signed in; Codex says so in the t
 5. If `auth.json` still exists, the daemon deletes it without reading it. If that fails, the instance stays signed in and the reason is shown.
 6. A process that this did not see end can still write the login back. While there may be one, no tab and no sign-in starts, and whatever appears is removed: until the tabs that outlived step 2 have ended, and for 10 seconds after a pane host or a private Codex was ended from outside. Then `closing` is cleared.
 
+**A sign-out through APAS is final.** A Codex that ignores the signals to end, and lost its daemon in a crash, can store the login again for as long as it runs. The next daemon does not know its process, and APAS signals nothing that it cannot prove to be its own. So after a sign-out through APAS, an `auth.json` that appears without a sign-in through APAS is not a login. `signed_out` in the list says so, also to the next daemon. No tab starts on it, it is never shown as signed in, and each 5-second check removes it again. If it cannot be removed, the state is `Unknown`. Only the next completed sign-in through APAS ends this. The price: whoever runs `codex login` by hand with this `CODEX_HOME` after a sign-out in APAS finds that login removed, and has to sign in through APAS. An instance that was never signed out through APAS, or was signed in through it since, keeps the rule above for a login that appears by itself.
+
+**A sign-in after a sign-out checks that the new login is the one that stays**, because such a Codex can still write:
+
+- *Before the new login is stored:* what it wrote is replaced. The file is removed before the sign-in starts, and no tab starts meanwhile.
+- *Between the new login and the end of the sign-in:* the Codex that signed in says from its memory whose login it got, and a second one, which reads the file, whose is there. The sign-in counts only if both name the same account. Otherwise the file is removed, and the person is told that the earlier login was stored over theirs and to sign in again.
+- *Later:* the file is another one than the one that was confirmed, so Codex is asked. If it names an account that was signed out here before, that is no new login but the earlier one: the instance is signed out again, its tabs end, and the person gets the same text. The list keeps a hash of each such account for this, and drops it when that account signs in here again.
+
+If one of the two does not answer, the sign-in succeeds and the question stays open as above; another account in the answer is then the earlier login. If the earlier login is of the same account, the two cannot be told apart. The same is true if it is written in the few milliseconds between Codex storing the new login and reading it back.
+
 **It is finished also if the daemon ends on the way.** The next one finds `closing` and starts again from step 1. Every step can be repeated. The 10 seconds of step 6 then always pass, because a Codex that the last daemon was ending may still run without a pane host that says so. If the list cannot be written, as on a full disk, the sign-out goes on without the note: an instance whose login cannot be removed because of that would be worse. The list is then written as soon as it can be.
 
 The tabs and their history stay. After a new sign-in, rebooting a tab's agent resumes its conversation, **now with the new person's login**. APAS cannot see whether OpenAI revoked the old tokens, so the confirmation tells the person where to end the session at OpenAI.
 
-**Delete** does the same, then renames `<id>` to `.deleting-<id>`, removes it, and drops it from the list. Once the directory is gone the instance is deleted, also if the list cannot be written: that is tried again at every check and at the next daemon start. Leftovers are removed at the next daemon start. Codex's own conversation files go with it; the history in APAS stays. Its tabs stay as stopped tabs that can only be closed: "This tab's Codex instance no longer exists on this machine. Close this tab and open a new one."
+**Delete** does the same, then renames `<id>` to `.deleting-<id>`, puts an empty file in its place, removes the directory, and drops the instance from the list. The empty file stays: a Codex that still runs would otherwise make the directory again and store its login there, where nobody looks any more. Without that file in place the instance stays on the list. Once the directory is gone the instance is deleted, also if the list cannot be written: that is tried again at every check and at the next daemon start. Leftovers are removed at the next daemon start. Codex's own conversation files go with it; the history in APAS stays. Its tabs stay as stopped tabs that can only be closed: "This tab's Codex instance no longer exists on this machine. Close this tab and open a new one."
 
 **How the daemon ends tabs.** Projects run inside the daemon, so this is one in-process module that both sides use:
 

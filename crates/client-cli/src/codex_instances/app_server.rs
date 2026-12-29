@@ -395,12 +395,16 @@ impl AppServer {
     }
 
     /// The ChatGPT account of the stored login. `None` for another kind of
-    /// login, such as an API key.
+    /// login, such as an API key. That Codex sees no login at all is an error:
+    /// it says nothing about the one that is there.
     pub async fn account(&mut self) -> Result<Option<CodexAccountLabel>, CodexError> {
         let answer = self
             .call("account/read", Some(json!({"refreshToken": false})))
             .await?;
         let account = &answer["account"];
+        if !account.is_object() {
+            return Err(CodexError::Refused(String::new()));
+        }
         if account.get("type").and_then(Value::as_str) != Some("chatgpt") {
             return Ok(None);
         }

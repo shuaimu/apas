@@ -167,12 +167,24 @@ Signing out SHALL stop new tabs on the instance, end its running tabs in every p
 - **WHEN** the daemon is replaced or fails after a sign-out was accepted and before the login is gone
 - **THEN** the next daemon starts no tab on the instance and removes the login
 
+#### Scenario: Something that still runs stores the login again
+- **WHEN** a login appears on an instance after a sign-out through APAS, and nobody signed in to it through APAS since
+- **THEN** no tab starts on it, it is not shown as signed in, and it is removed, also after the daemon was replaced
+
+#### Scenario: The earlier login is stored over a new one
+- **WHEN** the login of an account that was signed out through APAS replaces the login of a person who signed in later
+- **THEN** the instance is signed out and that person is told to sign in again
+
+#### Scenario: Codex cannot say whose login it is
+- **WHEN** the stored login's file changed and Codex does not answer whose login it is
+- **THEN** the person who signed in stays, running tabs keep running, and Codex is asked again until it answers
+
 #### Scenario: The directory was opened to others
 - **WHEN** somebody made an instance's directory readable to others
 - **THEN** no tab starts on it, and its person and a sign-out still work as before
 
 ### Requirement: Deleting an instance removes its login and directory
-Deleting SHALL do what signing out does and then remove the instance's directory. Its tabs SHALL remain as stopped tabs with readable history that can be closed but not started. The interface SHALL NOT claim that the history kept by APAS is deleted.
+Deleting SHALL do what signing out does and then remove the instance's directory. A process that still runs on it SHALL NOT be able to store a login there again. Its tabs SHALL remain as stopped tabs with readable history that can be closed but not started. The interface SHALL NOT claim that the history kept by APAS is deleted.
 
 #### Scenario: Deleted while a tab runs
 - **WHEN** the machine's owner confirms deleting an instance that a running tab uses

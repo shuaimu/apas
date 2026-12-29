@@ -8,6 +8,7 @@
 //!     home/                   0700   CODEX_HOME, with the login in auth.json
 //!     sqlite/                 0700   CODEX_SQLITE_HOME
 //!     usage.json              0600   the last usage limits
+//!   <id>                      0600   an empty file, where a deleted one was
 //! ```
 //!
 //! `auth.json` is never opened here. Whether it exists is all this needs to
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use shared::{
     is_codex_instance_id, normalize_codex_instance_name, CodexAccountLabel, UsageLimits,
     CODEX_INSTANCES_MAX,
@@ -102,9 +104,19 @@ pub(super) struct Record {
     /// What [`super::TabLease::sign_in`] says of this login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
-    /// The file that all of this was found out for.
+    /// The file for which Codex said whose login it is. While another one is
+    /// there, or this is absent, that question is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_file: Option<LoginFile>,
+    /// The last login was signed out through APAS, and nobody signed in
+    /// through APAS since. A login that appears now was written back by
+    /// something that still runs: it is not used, and it is removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
+    /// Marks of the accounts that were signed out here, to notice one that is
+    /// written back over a later login.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_out_accounts: Vec<String>,
     /// While this is here no tab starts on the instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing: Option<Accepted>,
@@ -122,6 +134,8 @@ impl Record {
             account: None,
             sign_in: None,
             login_file: None,
+            signed_out: false,
+            signed_out_accounts: Vec::new(),
             closing: None,
         }
     }
@@ -140,7 +154,40 @@ impl Record {
         self.signed_in_by.is_some()
             || self.signed_in_at.is_some()
             || self.account.is_some()
+            || self.sign_in.is_some()
             || self.login_file.is_some()
+    }
+
+    /// The login was signed out through APAS, which is final.
+    pub fn sign_out(&mut self) {
+        let mark = self.account.as_ref().and_then(|known| self.mark(known));
+        if let Some(mark) = mark.filter(|mark| !self.signed_out_accounts.contains(mark)) {
+            self.signed_out_accounts.push(mark);
+        }
+        self.forget_login();
+        self.signed_out = true;
+    }
+
+    /// Codex said whose login is in `file`.
+    pub fn learn(&mut self, account: Option<CodexAccountLabel>, file: Option<LoginFile>) {
+        if let Some(mark) = account.as_ref().and_then(|account| self.mark(account)) {
+            self.signed_out_accounts.retain(|other| *other != mark);
+        }
+        self.account = account;
+        self.login_file = file;
+    }
+
+    pub fn was_signed_out(&self, account: &CodexAccountLabel) -> bool {
+        self.mark(account)
+            .is_some_and(|mark| self.signed_out_accounts.contains(&mark))
+    }
+
+    /// Tells an account from another on this instance without its email, which
+    /// is not kept after a sign-out.
+    fn mark(&self, account: &CodexAccountLabel) -> Option<String> {
+        let email = account.email.as_ref()?.to_lowercase();
+        let digest = Sha256::digest(format!("{} {email}", self.id));
+        Some(digest[..16].iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -383,6 +430,8 @@ impl Storage {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => {}
         }
+        // [`Storage::take_off`] insists on it.
+        self.dir(id).block();
         remove_whatever(&leaving);
         // Anything else that remains is removed at the next daemon start.
         if InstanceDir(leaving).login_stored() {
@@ -391,7 +440,12 @@ impl Storage {
         Ok(())
     }
 
+    /// Forget a deleted instance. After this nobody looks at its place any
+    /// more, so nothing may be able to write there.
     pub fn take_off(&self, id: &str) -> Result<(), ChangeError> {
+        if !self.dir(id).block() {
+            return Err(ChangeError::Io(ErrorKind::Other));
+        }
         self.change(|list| {
             list.retain(|record| record.id != id);
             Ok(())
@@ -630,9 +684,25 @@ impl InstanceDir {
         let _ = fs::remove_file(self.usage_file());
     }
 
-    /// Remove what a process of a deleted instance wrote after the deletion.
-    pub fn remove_all(&self) {
-        remove_whatever(&self.0);
+    /// Leave an empty file in the place of a deleted instance, and remove what
+    /// is there. A Codex that still runs on it would create the directory again
+    /// to store its login; in a file it cannot. The file stays for good, as
+    /// nobody knows when the last such Codex ends. Whether it is there.
+    pub fn block(&self) -> bool {
+        // More than once, for a Codex that writes at this very moment.
+        for _ in 0..3 {
+            let mut file = OpenOptions::new();
+            match file.write(true).create_new(true).mode(0o600).open(&self.0) {
+                Ok(_) => return true,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+            if fs::symlink_metadata(&self.0).is_ok_and(|meta| meta.is_file()) {
+                return true;
+            }
+            remove_whatever(&self.0);
+        }
+        false
     }
 }
 
