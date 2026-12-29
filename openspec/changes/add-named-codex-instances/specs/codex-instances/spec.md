@@ -97,6 +97,26 @@ APAS SHALL start Codex's device-code sign-in on the machine and show OpenAI's li
 - **WHEN** the machine's Codex does not know the sign-in request
 - **THEN** the person is told to update Codex on that machine
 
+#### Scenario: The server restarts during a sign-in
+- **WHEN** the server restarts while a person's sign-in is under way
+- **THEN** its code is not shown again, the sign-in is cancelled, and the person can start another
+
+### Requirement: The server verifies who signed in
+The server SHALL NOT rely on a machine's word about a person. It SHALL show a sign-in under way as a person's own, with its code, only when it passed on that person's request for that instance and the machine did not refuse it. It SHALL ask the machine to cancel any other sign-in. It SHALL name a person as the one who signed in only when a request of theirs completed, or, for a login it learns of in a machine's first report after the server started, when that person has access to the machine. It SHALL write one audit record for each completed sign-in, and none for a login it did not see completed. It SHALL limit the length of every text it accepts from a machine.
+
+#### Scenario: A machine reports a sign-in the person did not start
+- **WHEN** a machine reports a sign-in under way, with a code, in the name of a person who did not ask for it
+- **THEN** that person is shown no code and no sign-in of their own
+- **AND** the server asks the machine to cancel it
+
+#### Scenario: A machine names a person who did not sign in
+- **WHEN** a machine reports a login in the name of a person whose sign-in the server did not see
+- **THEN** no email is shown for it and no sign-in is recorded in the audit history
+
+#### Scenario: A login from before a server restart
+- **WHEN** the server restarts and a machine reports the login of a person who still has access to it
+- **THEN** the login is shown as theirs, and no new sign-in is recorded
+
 ### Requirement: The login never reaches the APAS server
 The daemon SHALL NOT send any access token, refresh token or credential file to the server, and SHALL NOT log one. The server SHALL keep a one-time code in memory only, SHALL send it only to the person who started that sign-in, and SHALL NOT log it. APAS SHALL NOT offer a sign-in that sends an API key or token through the server. The server SHALL keep no record of instances on disk except audit records.
 
@@ -152,7 +172,7 @@ Deleting SHALL do what signing out does and then remove the instance's directory
 - **AND** its conversation in APAS stays readable
 
 ### Requirement: A login is signed out when its person loses access
-When the person who signed in no longer owns the machine, is no longer a permitted member, and has no role in any project of the machine's owner, or when their account is suspended, APAS SHALL sign that login out and cancel a sign-in they have under way. It SHALL do so at once when the machine is connected, and otherwise when the machine next registers. A failed check SHALL change nothing.
+When the person who signed in has no route left to the machine, or when their account is suspended, APAS SHALL sign that login out and cancel a sign-in they have under way. A route SHALL mean owning the machine, being an active cluster member permitted to use it, or having a role in an active project of the machine's owner that is on that machine, running or not. It SHALL do so at once when the machine is connected, and otherwise when the machine next registers. A machine or project that is only stopped or offline SHALL NOT end a login. A failed check SHALL change nothing, and a failure elsewhere in the request that ended the access SHALL NOT prevent the sign-out.
 
 #### Scenario: A project share is revoked
 - **WHEN** a person's only access to a machine was a project share, and it is revoked while their login is on that connected machine
@@ -163,7 +183,19 @@ When the person who signed in no longer owns the machine, is no longer a permitt
 - **THEN** the login is signed out when the machine registers again
 
 #### Scenario: Other access remains
-- **WHEN** one of a person's two project shares with the machine's owner is revoked
+- **WHEN** a person has shares in two projects on a machine and one of them is revoked
+- **THEN** their login there stays signed in
+
+#### Scenario: What remains is on another machine
+- **WHEN** a person's last project on a machine is no longer shared with them, and they still have a project of the same owner on another machine
+- **THEN** their login on the first machine is signed out
+
+#### Scenario: The project is suspended
+- **WHEN** a person's only route to a machine is a project, and that project is suspended
+- **THEN** their login there is signed out
+
+#### Scenario: The project is closed
+- **WHEN** the project that gives a person access to a machine is closed, or the machine is offline
 - **THEN** their login stays signed in
 
 ### Requirement: Requests about instances are answered once and never repeated
