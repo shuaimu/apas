@@ -874,13 +874,19 @@ async fn a_sign_in_can_be_cancelled_before_it_has_a_code() {
         );
         lab.codex.assert_nothing_runs().await;
 
-        // The person starts again.
+        // The person starts again, thinks better of it, and starts again. The
+        // page offers it as soon as the last one is off the report.
         lab.codex.set_mode("ok");
-        eventually("the instance to be free", || {
-            lab.service.is_quiet_for_test(&id).then_some(())
-        })
-        .await;
         lab.start_sign_in(&id).await;
+        for _ in 0..3 {
+            lab.until(&id, |report| {
+                let pending = report.pending.as_ref();
+                pending.is_some_and(|pending| pending.code.is_some())
+            })
+            .await;
+            lab.cancel(&id).await.unwrap();
+            lab.start_sign_in(&id).await;
+        }
         lab.codex.approve();
         lab.until(&id, |report| report.account.is_some()).await;
         lab.finish().await;

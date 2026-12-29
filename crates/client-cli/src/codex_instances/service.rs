@@ -846,6 +846,13 @@ impl Service {
         let Some(person) = requested_by else {
             return Err("A sign-in needs the person who asks for it.".into());
         };
+        // A cancelled one leaves the report at once, and its Codex takes a
+        // moment to end. Whoever starts again then is not asked to try twice.
+        let ended = |entry: &Entry| {
+            let sign_in = entry.sign_in.as_ref();
+            !sign_in.is_some_and(|sign_in| *sign_in.cancel.borrow())
+        };
+        self.wait_until(&id, ended, self.timings().close * 2).await;
         let found = self.look_again(&id).await?;
         let (cancel, cancelled) = watch::channel(false);
         let dir = self
@@ -1311,24 +1318,29 @@ impl Service {
         });
     }
 
-    /// Wait for the cancelled private Codex processes to end. They have limits
-    /// of their own, and one that keeps none of them is ended here. Whether
-    /// that was not necessary.
-    async fn wait_until_quiet(&self, id: &str) -> bool {
+    /// Whether `is_so` came to be, or the instance is gone, within `limit`.
+    async fn wait_until(&self, id: &str, is_so: impl Fn(&Entry) -> bool, limit: Duration) -> bool {
         let mut changes = self.changes();
-        let quiet = async {
+        let so = async {
             loop {
                 changes.mark_unchanged();
-                if self.with(id, |entry| entry.is_quiet()) != Some(false)
+                if self.with(id, |entry| is_so(entry)) != Some(false)
                     || changes.changed().await.is_err()
                 {
                     return;
                 }
             }
         };
-        if tokio::time::timeout(self.timings().quiet, quiet)
+        tokio::time::timeout(limit, so).await.is_ok()
+    }
+
+    /// Wait for the cancelled private Codex processes to end. They have limits
+    /// of their own, and one that keeps none of them is ended here. Whether
+    /// that was not necessary.
+    async fn wait_until_quiet(&self, id: &str) -> bool {
+        if self
+            .wait_until(id, Entry::is_quiet, self.timings().quiet)
             .await
-            .is_ok()
         {
             return true;
         }
@@ -1874,10 +1886,6 @@ impl Service {
     /// As if a private Codex ran that ends for nothing.
     pub(super) fn never_quiet_for_test(&self, id: &str) {
         self.with(id, |entry| entry.asking = Some(watch::channel(false).0));
-    }
-
-    pub(super) fn is_quiet_for_test(&self, id: &str) -> bool {
-        self.with(id, |entry| entry.is_quiet()).unwrap()
     }
 
     /// Put an instance here that is in no list, for `testing`.
