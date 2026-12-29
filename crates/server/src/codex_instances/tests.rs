@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 
 mod access_ends;
+mod log;
 mod people;
 mod rules;
 mod tabs;
@@ -338,6 +339,8 @@ async fn world() -> World {
     let mut config = Config::default();
     config.database.path = db_path.to_string_lossy().into_owned();
     config.system_admin.bootstrap_password = "codex-test-bootstrap".to_string();
+    // By default the server mails through this machine's own `sendmail`.
+    config.smtp.enabled = false;
     system_admin::seed_system_admin(&db, &config.system_admin)
         .await
         .unwrap();

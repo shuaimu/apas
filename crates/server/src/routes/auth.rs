@@ -422,7 +422,8 @@ pub struct DeviceCompleteRequest {
     pub user_id: String,
 }
 
-/// Generate a device code for CLI login
+/// Generate a device code for CLI login. Whoever has the code can fetch the
+/// login's token with it, so it is never logged.
 /// POST /auth/device-code
 pub async fn device_code(State(state): State<AppState>) -> Json<DeviceCodeResponse> {
     // Generate random 8-character code
@@ -444,7 +445,7 @@ pub async fn device_code(State(state): State<AppState>) -> Json<DeviceCodeRespon
         },
     );
 
-    tracing::info!("Generated device code: {}", code);
+    tracing::info!("Generated device code");
 
     Json(DeviceCodeResponse {
         url: format!("{}/login?code={}", WEB_UI_URL, code),
@@ -459,7 +460,7 @@ pub async fn device_poll(
     State(state): State<AppState>,
     Json(req): Json<DevicePollRequest>,
 ) -> Result<Json<DevicePollResponse>, AppError> {
-    tracing::info!("Device poll request for code: {}", req.code);
+    tracing::info!("Device poll request");
 
     // Clean up expired codes first
     state.device_codes.retain(|_, v| v.expires_at > Utc::now());
@@ -471,18 +472,17 @@ pub async fn device_poll(
     match removed {
         Some((code, code_state)) => {
             tracing::info!(
-                "Found device code {}, user_id: {:?}, expires_at: {:?}",
-                code,
+                "Found device code, user_id: {:?}, expires_at: {:?}",
                 code_state.user_id,
                 code_state.expires_at
             );
 
             if code_state.expires_at <= Utc::now() {
-                tracing::info!("Device code {} expired", code);
+                tracing::info!("Device code expired");
                 Ok(Json(DevicePollResponse::Expired))
             } else if let Some(user_id) = code_state.user_id {
                 // User has completed login - generate token
-                tracing::info!("Device code {} - user_id is Some, generating token", code);
+                tracing::info!("Device code linked to user {}, generating token", user_id);
                 let user = state
                     .db
                     .get_user_by_id(&user_id.to_string())
@@ -495,20 +495,20 @@ pub async fn device_poll(
                 }
                 let token = generate_token(&user_id.to_string(), &state.config.auth)?;
                 state.db.record_user_login(&user.id).await?;
-                tracing::info!("Device code {} completed for user {}", code, user_id);
+                tracing::info!("Device code completed for user {}", user_id);
                 Ok(Json(DevicePollResponse::Success {
                     token,
                     user_id: user_id.to_string(),
                 }))
             } else {
                 // Still waiting - put it back
-                tracing::info!("Device code {} still pending, re-inserting", code);
+                tracing::info!("Device code still pending, re-inserting");
                 state.device_codes.insert(code, code_state);
                 Ok(Json(DevicePollResponse::Pending))
             }
         }
         None => {
-            tracing::info!("Device code {} not found", req.code);
+            tracing::info!("Device code not found");
             Ok(Json(DevicePollResponse::Expired))
         }
     }
@@ -552,7 +552,7 @@ pub async fn device_complete(
                 return Err(AppError::BadRequest("Device code expired".to_string()));
             }
             code_state.user_id = Some(user_id);
-            tracing::info!("Device code {} linked to user {}", req.code, user_id);
+            tracing::info!("Device code linked to user {}", user_id);
             Ok(Json(serde_json::json!({ "success": true })))
         }
         None => Err(AppError::BadRequest("Invalid device code".to_string())),
@@ -626,8 +626,7 @@ pub async fn forgot_password(
         }
     } else {
         tracing::warn!(
-            "SMTP not configured, password reset token: {} for {}",
-            token,
+            "SMTP not configured, no password reset link sent to {}",
             req.email
         );
     }

@@ -127,7 +127,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     Err(err) => {
                         tracing::warn!(
                             "Failed to parse daemon registration message: {}",
-                            super::parse_error_position(&err)
+                            crate::logging::parse_error_position(&err)
                         );
                     }
                 }
@@ -280,7 +280,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             Err(err) => {
                                 tracing::warn!(
                                     "Failed to parse daemon message: {}",
-                                    super::parse_error_position(&err)
+                                    crate::logging::parse_error_position(&err)
                                 );
                             }
                         }
@@ -409,6 +409,7 @@ async fn apply_registered_daemon_message(
     match message {
         DaemonToServer::AutonomousJob { report } => {
             if let Err(error) = crate::jobs::report(state, *machine_id, report).await {
+                let error = crate::logging::error_text(&error);
                 tracing::warn!(%machine_id, %error, "Rejected autonomous job report");
             }
         }

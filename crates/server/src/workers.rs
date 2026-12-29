@@ -6,6 +6,7 @@ use crate::{
         workers::{self as store, StoredWorker},
     },
     jobs,
+    logging::error_text,
     state::AppState,
 };
 use anyhow::{ensure, Result};
@@ -2079,7 +2080,7 @@ pub(crate) async fn tick(state: &AppState) -> Result<()> {
         if let Err(error) =
             jobs::refresh_review(state, worker.detail.mandate.approved_by, job, run).await
         {
-            tracing::debug!(%error,worker_id=%worker.detail.worker.id,"Worker review refresh deferred");
+            tracing::debug!(error=%error_text(&error),worker_id=%worker.detail.worker.id,"Worker review refresh deferred");
         }
     }
     for old in state.db.due_workers(&time, 32).await? {
@@ -2094,7 +2095,7 @@ pub(crate) async fn tick(state: &AppState) -> Result<()> {
         tokio::spawn(async move {
             let _claim = PendingClaim { state: &state, id };
             if let Err(error) = claim_with_outcome(&state, &old).await {
-                tracing::warn!(%error,worker_id=%id,"Worker eligibility reconciliation failed");
+                tracing::warn!(error=%error_text(&error),worker_id=%id,"Worker eligibility reconciliation failed");
             }
         });
     }

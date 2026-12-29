@@ -4,6 +4,7 @@ use crate::{
         job_policy::{authorize_job_action, effective_job_policy, JobAction},
         jobs::{self as store, StoredJob},
     },
+    logging::error_text,
     state::AppState,
 };
 use anyhow::{ensure, Result};
@@ -885,7 +886,7 @@ pub async fn report(state: &AppState, machine: Uuid, report: JobWorkerReport) ->
             );
             for inventory in runs {
                 if let Err(error) = reconcile_inventory(state, machine, owner, inventory).await {
-                    tracing::warn!(%machine,%error,"Rejected stale or unknown inventory entry");
+                    tracing::warn!(%machine,error=%error_text(&error),"Rejected stale or unknown inventory entry");
                 }
             }
             return Ok(());
@@ -1924,7 +1925,7 @@ async fn dispatch_tick(state: &AppState) -> Result<()> {
     crate::workers::tick(state).await?;
     for (project, event) in state.db.pending_job_notifications().await? {
         if let Err(error) = deliver_notification(state, &project, &event).await {
-            tracing::warn!(%error,"Durable job notification deferred");
+            tracing::warn!(error=%error_text(&error),"Durable job notification deferred");
         }
     }
     for old in state.db.all_jobs().await? {
@@ -2237,12 +2238,12 @@ pub async fn run_dispatcher(state: AppState) {
     let mut ticks = 0u64;
     loop {
         if let Err(error) = dispatch_tick(&state).await {
-            tracing::warn!(%error,"Job dispatcher reconciliation failed");
+            tracing::warn!(error=%error_text(&error),"Job dispatcher reconciliation failed");
         }
         ticks += 1;
         if ticks % 720 == 0 {
             if let Err(error) = state.db.retain_job_content().await {
-                tracing::warn!(%error,"Job retention failed");
+                tracing::warn!(error=%error_text(&error),"Job retention failed");
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -2444,7 +2445,7 @@ async fn fanout(state: &AppState, project: &str, event: &JobEvent) {
         }
     }
     if let Err(error) = deliver_notification(state, project, event).await {
-        tracing::warn!(%error,"Job notification enqueue deferred");
+        tracing::warn!(error=%error_text(&error),"Job notification enqueue deferred");
     }
 }
 

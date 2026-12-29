@@ -12,6 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufR
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
+use crate::logging::parse_error_position;
+
 static SESSION_GC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Ceiling on one session's `messages.jsonl`.
@@ -805,7 +807,7 @@ impl FileStorage {
             match serde_json::from_str::<StoredMessage>(&line) {
                 Ok(msg) => all_messages.push(msg),
                 Err(e) => {
-                    tracing::warn!("Failed to parse message line: {}", e);
+                    tracing::warn!("Failed to parse message line: {}", parse_error_position(&e));
                 }
             }
         }
@@ -1163,7 +1165,7 @@ impl FileStorage {
             match serde_json::from_str::<StoredMessage>(&line) {
                 Ok(msg) => all_messages.push(msg),
                 Err(e) => {
-                    tracing::warn!("Failed to parse message line: {}", e);
+                    tracing::warn!("Failed to parse message line: {}", parse_error_position(&e));
                 }
             }
         }
@@ -1244,7 +1246,7 @@ impl FileStorage {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to parse message line: {}", e);
+                    tracing::warn!("Failed to parse message line: {}", parse_error_position(&e));
                 }
             }
         }
@@ -1568,7 +1570,11 @@ fn consume_line(
     let mut msg = match serde_json::from_slice::<StoredMessage>(line) {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!("Failed to parse message line ({} bytes): {}", line.len(), e);
+            tracing::warn!(
+                "Failed to parse message line ({} bytes): {}",
+                line.len(),
+                parse_error_position(&e)
+            );
             return true;
         }
     };
@@ -1603,7 +1609,11 @@ fn consume_per_pane_after_line(
     let mut msg = match serde_json::from_slice::<StoredMessage>(line) {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!("Failed to parse message line ({} bytes): {}", line.len(), e);
+            tracing::warn!(
+                "Failed to parse message line ({} bytes): {}",
+                line.len(),
+                parse_error_position(&e)
+            );
             return true;
         }
     };
@@ -1664,7 +1674,11 @@ fn consume_per_pane_line(
     let mut msg = match serde_json::from_slice::<StoredMessage>(line) {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!("Failed to parse message line ({} bytes): {}", line.len(), e);
+            tracing::warn!(
+                "Failed to parse message line ({} bytes): {}",
+                line.len(),
+                parse_error_position(&e)
+            );
             return true;
         }
     };

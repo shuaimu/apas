@@ -50,7 +50,7 @@ pub(super) async fn register_cli(
 }
 
 /// The project running on `machine` with `panes`.
-async fn running(
+pub(super) async fn running(
     w: &World,
     machine: Uuid,
     host: &str,

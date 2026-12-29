@@ -6,6 +6,7 @@ mod config;
 mod db;
 mod error;
 mod jobs;
+mod logging;
 mod mobile_metrics;
 mod notifications;
 mod open_state;
@@ -29,19 +30,10 @@ fn main() -> Result<()> {
     runtime.block_on(async_main())
 }
 
-/// The WebSocket library writes whole messages to its trace log, and those
-/// carry tokens, prompts, names and one-time codes. A broad `RUST_LOG=trace`
-/// must not put them in the server's log.
-fn without_websocket_contents(
-    filter: tracing_subscriber::EnvFilter,
-) -> tracing_subscriber::EnvFilter {
-    filter.add_directive("tungstenite=info".parse().expect("a valid directive"))
-}
-
 async fn async_main() -> Result<()> {
     // Initialize tracing
     tracing_subscriber::registry()
-        .with(without_websocket_contents(
+        .with(logging::without_message_contents(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "apas_server=debug,tower_http=debug".into()),
         ))

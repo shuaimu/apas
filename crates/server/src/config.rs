@@ -366,14 +366,40 @@ impl Config {
 
     fn load_from_path(path: &PathBuf) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content)?;
-        Ok(config)
+        // The error's own text quotes the line, which can hold a password.
+        toml::from_str(&content).map_err(|error| {
+            let line = error
+                .span()
+                .and_then(|span| content.get(..span.start))
+                .map_or(0, |before| before.matches('\n').count() + 1);
+            anyhow::anyhow!("{} cannot be read: see line {line}", path.display())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server ends with this error, and it goes to the journal.
+    #[test]
+    fn an_unreadable_config_is_reported_without_its_line() {
+        let path = std::env::temp_dir().join(format!("apas-config-{}.toml", uuid::Uuid::new_v4()));
+        for (content, line) in [
+            ("[auth]\njwt_secret = \"s3cret\n", 2),
+            ("[smtp]\nenabled = true\nport = \"s3cret\"\n", 3),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert!(toml::from_str::<Config>(content)
+                .unwrap_err()
+                .to_string()
+                .contains("s3cret"));
+            let error = format!("{:?}", Config::load_from_path(&path).unwrap_err());
+            assert!(!error.contains("s3cret"), "{error}");
+            assert!(error.contains(&format!("line {line}")), "{error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn auth_with(domains: &[&str]) -> AuthConfig {
         AuthConfig {

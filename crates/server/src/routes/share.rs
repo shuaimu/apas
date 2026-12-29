@@ -146,8 +146,7 @@ pub async fn generate_code(
     state.db.create_invitation_code(&invitation).await?;
 
     tracing::info!(
-        "Generated share code {} for session {}",
-        code,
+        "Generated share code for session {}",
         req.session_id
     );
 
@@ -239,9 +238,8 @@ pub async fn redeem_code(
     }
 
     tracing::info!(
-        "User {} redeemed share code {} for session {}",
+        "User {} redeemed share code for session {}",
         user_id,
-        req.code,
         invitation.session_id
     );
 

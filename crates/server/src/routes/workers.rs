@@ -91,7 +91,7 @@ impl IntoResponse for WorkerError {
             StatusCode::CONFLICT
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {
-            tracing::warn!(error=%self.error,"Worker API request failed");
+            tracing::warn!(error=%crate::logging::error_text(&self.error),"Worker API request failed");
         }
         (
             status,

@@ -6273,9 +6273,10 @@ async fn handle_web_input(
     }
 
     tracing::info!(
-        "Routing input to session {}: {:?}",
+        "Routing input to session {} with pane_id {:?}: {} bytes",
         sid,
-        text.chars().take(50).collect::<String>()
+        pane_id,
+        text.len()
     );
 
     let outcome = state
@@ -8542,7 +8543,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         "CreateProjectInstance: user={} machine={} repo={} name={}",
                         uid,
                         machine_id,
-                        git_remote,
+                        crate::logging::repository(&git_remote),
                         instance_name
                     );
 
@@ -9348,11 +9349,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             .await
                     {
                         tracing::info!(
-                            "Updating pane {} role for session {} (role={:?}, goal={:?})",
+                            "Updating pane {} role for session {} (bytes: role={:?}, goal={:?}, backstory={:?})",
                             pane_id,
                             sid,
-                            role,
-                            goal,
+                            role.as_deref().map(str::len),
+                            goal.as_deref().map(str::len),
+                            backstory.as_deref().map(str::len),
                         );
                         state
                             .sessions
@@ -10393,7 +10395,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                         tracing::warn!(
                                             %sid,
                                             pane_id,
-                                            %error,
+                                            error = %crate::logging::error_text(&error),
                                             "Failed to reconcile current pane summary"
                                         );
                                     }
@@ -10401,7 +10403,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             }
                         }
                         Err(error) => {
-                            tracing::warn!(%sid, pane_id, %error, "Failed to list pane summaries");
+                            tracing::warn!(%sid, pane_id, error = %crate::logging::error_text(&error), "Failed to list pane summaries");
                             state
                                 .sessions
                                 .send_to_web(
@@ -10469,7 +10471,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         Err(error) => tracing::warn!(
                             %sid,
                             pane_id,
-                            %error,
+                            error = %crate::logging::error_text(&error),
                             "Failed to refresh pane summary"
                         ),
                     }
@@ -10516,7 +10518,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 Err(e) => {
                     tracing::warn!(
                         "Failed to parse message: {}",
-                        super::parse_error_position(&e)
+                        crate::logging::parse_error_position(&e)
                     );
                 }
             }

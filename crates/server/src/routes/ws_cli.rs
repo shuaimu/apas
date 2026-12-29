@@ -299,7 +299,7 @@ pub(crate) async fn load_persisted_pane_roster(
             match state.storage.set_aside_pane_roster(session_id).await {
                 Ok(aside) => tracing::error!(
                     %session_id,
-                    %error,
+                    error = %crate::logging::error_text(&error),
                     aside = %aside.display(),
                     "the persisted pane roster does not parse; moved it aside and treating the roster as never saved"
                 ),
@@ -311,7 +311,7 @@ pub(crate) async fn load_persisted_pane_roster(
                 Err(set_aside) => {
                     tracing::error!(
                         %session_id,
-                        %error,
+                        error = %crate::logging::error_text(&error),
                         %set_aside,
                         "the persisted pane roster does not parse and could not be moved aside; it will not be saved over"
                     );
@@ -777,7 +777,12 @@ pub(crate) async fn handle_cli_user_input(
         return;
     }
 
-    tracing::info!("Received UserInput for session {}: {}", session_id, text);
+    tracing::info!(
+        "Received UserInput for session {} with pane_id {:?}: {} bytes",
+        session_id,
+        effective_pane_id,
+        text.len()
+    );
     let created_at = chrono::Utc::now().to_rfc3339();
     if let Err(error) = state
         .db
@@ -1543,14 +1548,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                         shared::MutationKind::Approval,
                                     );
                                 }
-                                // Char-boundary-safe slice: plain byte index can panic
-                                // mid-codepoint on multibyte content (e.g. `…`).
-                                let preview_end = {
-                                    let mut end = data.len().min(50);
-                                    while end > 0 && !data.is_char_boundary(end) { end -= 1; }
-                                    end
-                                };
-                                tracing::info!("Received Output for session {} with pane_id {:?}: {}", session_id, pane_id, &data[..preview_end]);
+                                tracing::info!("Received Output for session {} with pane_id {:?}: {} bytes", session_id, pane_id, data.len());
                                 // Route output to web client (if attached)
                                 let routed = state
                                     .sessions
@@ -1851,7 +1849,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     continue;
                                 };
                                 // Forward pane status to web clients
-                                tracing::info!("Pane status for session {}: pane_id={:?} = {:?}", session_id, pane_id, status);
+                                // A working tab's status says what the agent is doing, with
+                                // the command it runs or the text it searches for.
+                                let logged_status = match status.as_deref() {
+                                    None => "idle",
+                                    Some(shared::PANE_STATUS_PENDING_ANSWER) => shared::PANE_STATUS_PENDING_ANSWER,
+                                    Some(_) => "working",
+                                };
+                                tracing::info!("Pane status for session {}: pane_id={:?} = {}", session_id, pane_id, logged_status);
                                 // Cache so we can replay to web clients that attach
                                 // later (tab switch, sidebar switch) — the CLI won't
                                 // re-send the current status until it changes.
@@ -2015,6 +2020,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 if let Err(error) = super::ws_web::pane_tasks::observe(
                                     &state, cli_id, session_id, pane_id, *update,
                                 ).await {
+                                    let error = crate::logging::error_text(&error);
                                     tracing::warn!(%error, %session_id, pane_id, "could not record terminal task observation");
                                 }
                             }
@@ -2270,9 +2276,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 else {
                                     continue;
                                 };
+                                // The error is what `git` and `gh` printed, hooks included.
                                 tracing::info!(
-                                    "PR created for pane {} in session {}: url={:?} error={:?}",
-                                    pane_id, session_id, url, error,
+                                    "PR created for pane {} in session {}: url={:?} error_bytes={:?}",
+                                    pane_id, session_id, url, error.as_deref().map(str::len),
                                 );
                                 let category = if error.is_some() { "failure" } else { "pull_request" };
                                 let notification_dedupe = format!(
@@ -2537,7 +2544,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!("Failed to parse CLI message: {}", e);
+                                tracing::warn!("Failed to parse CLI message: {}", crate::logging::parse_error_position(&e));
                             }
                         }
                     }

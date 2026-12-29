@@ -1,9 +1,6 @@
 //! Decisions 6 and 9: what each person is sent, and what leaves no trace.
 
 use super::*;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const FREE: &str = "0000000000b0";
 const USED: &str = "0000000000b1";
@@ -603,43 +600,11 @@ async fn a_connection_that_changes_account_drops_what_it_was_shown() {
     assert_eq!(codex_frames(&viewer.so_far().await), 0);
 }
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// No code, link, name or email in the server's log at any level, neither
 /// while everything works nor when a frame cannot be read.
 #[tokio::test]
 async fn nothing_private_is_logged() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    // As `RUST_LOG=trace` has it, with the server's own cap.
-    let subscriber = tracing_subscriber::registry()
-        .with(crate::without_websocket_contents("trace".into()))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(move || writer.clone()),
-        );
-    // The test's runtime has one thread, so this covers the server's tasks.
-    // It also takes what libraries write with `log`, as the server does: the
-    // WebSocket library does.
-    let _logging = subscriber.set_default();
-    // While only one subscriber exists, tracing decides whether a log line is
-    // ever wanted from the thread that reaches it first. A test on another
-    // thread has none, and would turn the line off for this one too.
-    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-
+    let log = log::capture();
     let w = world().await;
     let member = w.person("member").await;
     let mut daemon = w.daemon_here().await;
@@ -703,13 +668,13 @@ async fn nothing_private_is_logged() {
     let command = daemon.command().await;
     daemon.answer(&command.request_id, refused(NAME)).await;
     w.handled(&mut daemon, w.here, HERE).await;
-    let logged = || String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     eventually("the unregistered daemon's frame", || {
-        logged().contains("Failed to parse daemon registration message: data error")
+        log.text()
+            .contains("Failed to parse daemon registration message: data error")
     })
     .await;
 
-    let log = logged();
+    let log = log.text();
     for line in [
         "Failed to parse daemon message: data error",
         "Failed to parse message: syntax error at line 1 column 1",

@@ -19,7 +19,7 @@ mod local_projects;
 mod mobile;
 pub(crate) mod mobile_auth;
 mod mobile_notifications;
-mod project_join;
+pub(crate) mod project_join;
 pub(crate) mod projects;
 mod server_load;
 pub(crate) mod share;
@@ -30,28 +30,6 @@ mod ws_daemon;
 pub(crate) mod ws_web;
 
 pub use system_admin::seed_system_admin;
-
-/// Where a frame could not be parsed, for a log line. The error's own text can
-/// quote a value of the frame, and a frame can carry a name, an email or a
-/// one-time sign-in code.
-fn parse_error_position(error: &serde_json::Error) -> String {
-    let kind = match error.classify() {
-        serde_json::error::Category::Io => "read",
-        serde_json::error::Category::Syntax => "syntax",
-        serde_json::error::Category::Data => "data",
-        serde_json::error::Category::Eof => "end of input",
-    };
-    // A value that does not fit a frame's type is found after the text was
-    // read, and serde then knows no position.
-    if error.line() == 0 {
-        return format!("{kind} error");
-    }
-    format!(
-        "{kind} error at line {} column {}",
-        error.line(),
-        error.column()
-    )
-}
 
 pub fn create_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
@@ -259,7 +237,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/ws/cli", get(ws_cli::ws_handler))
         .route("/ws/daemon", get(ws_daemon::ws_handler))
         // Middleware
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(crate::logging::request_span::<axum::body::Body>),
+        )
         .layer(cors)
         .with_state(state)
 }

@@ -421,7 +421,7 @@ pub(super) async fn create_joined_instance(
                 user = %requester,
                 machine = %request.machine_id,
                 project = %project_id,
-                repo = %request.git_remote,
+                repo = %crate::logging::repository(&request.git_remote),
                 "CreateProjectInstance: joining an existing project"
             );
             let command = ServerToDaemon::CreateProjectInstance {

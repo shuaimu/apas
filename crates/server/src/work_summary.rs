@@ -1,6 +1,7 @@
 use crate::{
     config::SummaryConfig,
     db::Database,
+    logging::error_text,
     session::{instances::PaneOwner, SessionManager},
     storage::{FileStorage, PaneWorkSummaryDocument, StoredMessage},
 };
@@ -462,6 +463,7 @@ impl PaneWorkSummaryService {
             {
                 Ok(bytes) => scanned_bytes = scanned_bytes.saturating_add(bytes as u64),
                 Err(error) => {
+                    let error = error_text(&error);
                     tracing::warn!(%session_id, %error, "Pane summary reconciliation failed")
                 }
             }
@@ -684,7 +686,7 @@ impl PaneWorkSummaryService {
         let mut document = match document_result {
             Ok(document) => document,
             Err(error) => {
-                tracing::warn!(%session_id, %error, "Pane summary cache is unreadable");
+                tracing::warn!(%session_id, error = %error_text(&error), "Pane summary cache is unreadable");
                 return Err(error);
             }
         };

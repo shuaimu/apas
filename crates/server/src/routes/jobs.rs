@@ -69,7 +69,7 @@ impl IntoResponse for JobError {
             StatusCode::CONFLICT
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {
-            tracing::warn!(error=%self.error,"Job API request failed");
+            tracing::warn!(error=%crate::logging::error_text(&self.error),"Job API request failed");
         }
         (
             status,
