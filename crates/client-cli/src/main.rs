@@ -260,8 +260,16 @@ fn without_websocket_contents(
     filter.add_directive("tungstenite=info".parse().expect("a valid directive"))
 }
 
+fn main() -> Result<()> {
+    // Before there is a second thread, and for every command: the daemon, its
+    // `exec` into another version, and the pane hosts, which get what their
+    // project's tmux server was started with.
+    let left_instance = codex_instances::leave_inherited_instance();
+    run(left_instance)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run(left_instance: bool) -> Result<()> {
     let cli = Cli::try_parse().unwrap_or_else(|err| {
         // A caller piping a task response into a JSON parser must also be
         // able to read argument errors, even before a task ID is available.
@@ -323,6 +331,9 @@ async fn main() -> Result<()> {
                 .with_writer(std::sync::Mutex::new(log))
         }))
         .init();
+    if left_instance {
+        tracing::info!("started from a tab on a Codex instance; its login is not used here");
+    }
 
     // Snapshot the exec path while it's still a clean, real on-disk
     // path. Later, when the binary gets replaced atomically (NFS

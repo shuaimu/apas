@@ -11,11 +11,13 @@
 //! - `app_server` talks to Codex. No other file knows its messages.
 //! - `service` holds the state and does what the server asks for.
 //! - `link` is one connection's reports and answers.
+//! - `environment` keeps an instance tab's environment out of other processes.
 //!
 //! **Nothing here logs a name, an email, a code, a link or Codex's own text.**
 //! Log lines carry instance ids.
 
 mod app_server;
+mod environment;
 mod link;
 mod service;
 mod storage;
@@ -31,6 +33,7 @@ use std::sync::OnceLock;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+pub(crate) use environment::leave_inherited_instance;
 pub(crate) use link::Link;
 pub(crate) use service::Service;
 

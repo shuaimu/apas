@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use super::CodexInstancePaths;
 
-const ROOT: &str = "codex";
+pub(super) const ROOT: &str = "codex";
 const LIST: &str = "instances.json";
 const LOCK: &str = "instances.lock";
 /// A directory still being filled, and one being removed. Only a daemon that
