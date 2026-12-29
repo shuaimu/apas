@@ -1,12 +1,49 @@
 import { isDeepseekModel } from "@/lib/providerOptions";
+import type { CodexInstancesByMachine } from "@/lib/codexInstances";
 import type {
+  PaneConfig,
   SessionInfo,
   SessionPaneSummary,
   SupportedProvider,
   UsageLimitedStatus,
   UsageLimits,
   UsageLimitsByProvider,
+  UsageLimitWindow,
 } from "@/lib/store";
+
+/** Read `shared::UsageLimits` as it is on the wire. What is not well-formed is
+ *  left out. */
+export function parseUsageLimits(raw: unknown): UsageLimits {
+  const limits = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const resetOf = (value: Record<string, unknown>): string | undefined => {
+    const reset = value.resets_at ?? value.reset_at ?? value.resetsAt ?? value.resetAt;
+    return typeof reset === "string" ? reset : undefined;
+  };
+  const toWindow = (value: unknown): UsageLimitWindow | undefined => {
+    if (!value || typeof value !== "object") return undefined;
+    const window = value as Record<string, unknown>;
+    if (typeof window.utilization !== "number") return undefined;
+    return { utilization: window.utilization, resetsAt: resetOf(window) };
+  };
+  const toUsageLimited = (value: unknown): UsageLimitedStatus | undefined => {
+    if (!value || typeof value !== "object") return undefined;
+    const limited = value as Record<string, unknown>;
+    if (typeof limited.window !== "string" || !limited.window.trim()) return undefined;
+    return {
+      window: limited.window,
+      resetsAt: resetOf(limited),
+      model: typeof limited.model === "string" && limited.model.trim() ? limited.model : undefined,
+    };
+  };
+  return {
+    fiveHour: toWindow(limits.five_hour ?? limits.fiveHour),
+    sevenDay: toWindow(limits.seven_day ?? limits.sevenDay),
+    fetchedAt:
+      (typeof limits.fetched_at === "string" ? limits.fetched_at : undefined) ??
+      (typeof limits.fetchedAt === "string" ? limits.fetchedAt : undefined),
+    usageLimited: toUsageLimited(limits.usage_limited ?? limits.usageLimited),
+  };
+}
 
 function paneUsageProvider(pane: SessionPaneSummary): SupportedProvider | null {
   if (pane.provider === "deepseek") return "deepseek";
@@ -82,17 +119,42 @@ function activePaneUsageLimit(
 }
 
 /**
+ * The limits of the login one tab spends. `clientLimits` is what the project's
+ * CLI reports per provider, which for Codex is the machine's Default login. A
+ * tab on a named Codex instance spends another login, so it gets that
+ * instance's limits, or none when this person has no view of it: Default's
+ * numbers would be wrong for it.
+ */
+export function tabUsageLimits(
+  pane: Pick<PaneConfig, "codex_instance" | "machine_id"> | null | undefined,
+  provider: SupportedProvider | null,
+  clientLimits: UsageLimitsByProvider | undefined,
+  codexInstances: CodexInstancesByMachine = {},
+): UsageLimits | undefined {
+  if (!provider) return undefined;
+  if (provider !== "codex" || !pane?.codex_instance) return clientLimits?.[provider];
+  const machine = pane.machine_id ? codexInstances[pane.machine_id] : undefined;
+  if (!machine?.accessible) return undefined;
+  return machine.instances.find((instance) => instance.instanceId === pane.codex_instance)?.limits;
+}
+
+/**
  * Resolve one pane's provider availability without conflating it with work.
  * A live per-client usage payload wins over the session-list snapshot; shared
- * viewers may have only the privacy-preserving snapshot.
+ * viewers may have only the privacy-preserving snapshot. For a tab on a named
+ * Codex instance neither is its login's: only `codexInstances` answers.
  */
 export function paneUsageLimit(
   session: Pick<SessionInfo, "cliClientId">,
   pane: SessionPaneSummary,
   usageLimits: Map<string, UsageLimitsByProvider>,
   nowMs: number = Date.now(),
+  codexInstances: CodexInstancesByMachine = {},
 ): UsageLimitedStatus | null {
   const provider = paneUsageProvider(pane);
+  if (provider === "codex" && pane.codex_instance) {
+    return activePaneUsageLimit(tabUsageLimits(pane, provider, undefined, codexInstances), pane, nowMs);
+  }
   const liveLimits = session.cliClientId && provider
     ? usageLimits.get(session.cliClientId)?.[provider]
     : undefined;

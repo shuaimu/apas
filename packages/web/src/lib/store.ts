@@ -44,6 +44,7 @@ import {
   parseOpenState,
   parseProjectHosts,
   parseProjectOpenStateFrame,
+  NOTHING_SENT_TEXT,
   PROJECT_OPEN_STATE_CAPABILITY,
   type MachinePart,
   type OpenState,
@@ -52,7 +53,7 @@ import {
 } from "./projectOpenState";
 import { parseMachineProviders } from "./machineChoice";
 import { receiveWorkerMessage } from "./workers";
-import type { AutopilotAction, AutopilotPromptChange, PaneAutopilotSummary } from "@apas/protocol";
+import type { AutopilotAction, AutopilotPromptChange, CodexInstanceAction, PaneAutopilotSummary } from "@apas/protocol";
 import {
   AUTOPILOT_OFFLINE_TEXT,
   autopilotRequestKind,
@@ -69,6 +70,15 @@ import {
   type AutopilotPromptsRequest,
   type ProjectAutopilotPrompts,
 } from "./autopilotPrompts";
+import {
+  CODEX_INSTANCES_CAPABILITY,
+  codexMachineView,
+  normalizeCodexInstanceName,
+  parseCodexInstancesFrame,
+  type CodexInstanceRequest,
+  type CodexInstancesByMachine,
+} from "./codexInstances";
+import { parseUsageLimits } from "./usageLimitStatus";
 
 // UUID generator with fallback for environments without crypto.randomUUID
 function generateId(): string {
@@ -196,6 +206,9 @@ export interface SessionPaneSummary {
   machine_id?: string | null;
   /** See `PaneConfig.hostname`. */
   hostname?: string | null;
+  /** See `PaneConfig.codex_instance`. The server's session list does not say
+   *  it; it is filled in here for a session whose roster this page holds. */
+  codex_instance?: string | null;
   is_working?: boolean;
   awaiting_answer?: boolean;
   idle_since?: string | null;
@@ -543,6 +556,11 @@ export interface PaneConfig {
   /** Display name of the pane's host. On an untagged pane it is the host the
    *  server last recorded the pane under, never proof of ownership. */
   hostname?: string | null;
+  /** The named Codex instance the tab runs on: an opaque id that means
+   *  something only on the tab's machine. Absent for that machine's Default
+   *  login. Its name is in that machine's view (`codexInstances`), which only
+   *  people with access to the machine receive. */
+  codex_instance?: string | null;
 }
 
 /** A new tab, as `addPane` takes it. */
@@ -561,6 +579,9 @@ export interface AddPaneSpec {
   };
   managed?: boolean;
   kind?: PaneKind;
+  /** The named Codex instance a Codex terminal tab runs on, by id; absent for
+   *  the machine's Default login. */
+  codexInstance?: string;
 }
 
 /**
@@ -869,6 +890,17 @@ interface AppState {
    *  settled. Kept settled so the dialog can say what became of its last one.
    *  Never resent. */
   autopilotPromptRequests: Record<string, AutopilotPromptsRequest>;
+  /** What this person may see of each machine's named Codex instances, by
+   *  machine id, as the server last sent it (`codex_instances`). In memory
+   *  only: a view can carry a one-time code. A machine without an entry has
+   *  sent no view, which is neither "no access" nor "no instances"; see
+   *  `lib/codexInstances.ts`. A dropped connection keeps the views, so a code
+   *  stays on the screen of a phone that lost its connection; the next one
+   *  starts without them, and the server sends them again. */
+  codexInstances: CodexInstancesByMachine;
+  /** Changes to Codex instances by request id: waiting for their receipt, or
+   *  settled until dismissed. Never resent. */
+  codexInstanceRequests: Record<string, CodexInstanceRequest>;
 
   // Messages (single pane mode / fallback)
   messages: Message[];
@@ -1157,6 +1189,8 @@ interface AppState {
      *  server that negotiated `project_instances_v1`. A registered machine
      *  that is not running the project is started first. */
     machineId?: string,
+    /** See `AddPaneSpec.codexInstance`. */
+    codexInstance?: string,
   ) => { success: boolean; error?: string; requestId?: string };
   /** Clone the project onto an owned machine as another instance of it, then
    *  add a tab there: one launch in `addPaneRequests`, going cloning →
@@ -1203,6 +1237,20 @@ interface AppState {
     sessionId: string,
     change: AutopilotPromptChange,
   ) => { success: boolean; error?: string; requestId?: string };
+  /** Add, rename, delete, sign in to or sign out one of a machine's named
+   *  Codex instances. `success` says whether one `change_codex_instance` was
+   *  sent; it is then tracked in `codexInstanceRequests` until its receipt.
+   *  `sessionId` is the session through which this person reaches the machine:
+   *  someone with a project share only must name one. A sign-in carries the
+   *  version of the notice the person was shown. Nothing is queued while the
+   *  page is offline, and nothing is ever sent again. */
+  changeCodexInstance: (
+    machineId: string,
+    sessionId: string | null | undefined,
+    action: CodexInstanceAction,
+  ) => { success: boolean; error?: string; requestId?: string };
+  /** Forget a request that is no longer in flight. */
+  dismissCodexInstanceRequest: (requestId: string) => void;
   reorderPanes: (paneIds: number[]) => void;
   /** Reboot the CLI of one of the project's instances; absent = the
    *  primary's. A daemon runs every project on its machine, so this restarts
@@ -1804,6 +1852,115 @@ function applyAutopilotPromptsReceipt(data: Record<string, unknown>, set: StoreS
     : {});
 }
 
+// The server answers a change to a machine's Codex instances within 20
+// seconds, for the machine when it has not answered itself.
+const CODEX_INSTANCE_RECEIPT_TIMEOUT_MS = 25_000;
+const codexInstanceRequestTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** The socket generation each request was sent on. */
+const codexInstanceRequestGenerations = new Map<string, number>();
+/** Counts the views received; see `CodexMachineView.revision`. */
+let codexInstancesRevision = 0;
+
+function clearCodexInstanceRequestTimer(requestId: string) {
+  const timer = codexInstanceRequestTimers.get(requestId);
+  if (timer) clearTimeout(timer);
+  codexInstanceRequestTimers.delete(requestId);
+}
+
+function withoutCodexInstanceRequests(
+  requests: Record<string, CodexInstanceRequest>,
+  drop: (request: CodexInstanceRequest) => boolean,
+): Record<string, CodexInstanceRequest> {
+  let changed = false;
+  const kept: Record<string, CodexInstanceRequest> = {};
+  for (const [id, request] of Object.entries(requests)) {
+    if (drop(request)) {
+      clearCodexInstanceRequestTimer(id);
+      codexInstanceRequestGenerations.delete(id);
+      changed = true;
+    } else {
+      kept[id] = request;
+    }
+  }
+  return changed ? kept : requests;
+}
+
+/** Everything held about Codex instances is one person's: it goes when they
+ *  sign out, and when another account signs in. */
+function withoutCodexInstances(
+  state: Pick<AppState, "codexInstanceRequests">,
+): Pick<AppState, "codexInstances" | "codexInstanceRequests"> {
+  return {
+    codexInstances: {},
+    codexInstanceRequests: withoutCodexInstanceRequests(state.codexInstanceRequests, () => true),
+  };
+}
+
+/** Report changes whose receipt can no longer be relied on. They are never
+ *  sent again: the machine may already have made them. */
+function markCodexInstanceRequestsUnconfirmed(
+  set: StoreSet,
+  cause: NonNullable<CodexInstanceRequest["cause"]>,
+  shouldMark: (request: CodexInstanceRequest) => boolean,
+) {
+  set((state) => {
+    let changed = false;
+    const next = { ...state.codexInstanceRequests };
+    for (const [id, request] of Object.entries(state.codexInstanceRequests)) {
+      if (request.status !== "pending" || !shouldMark(request)) continue;
+      clearCodexInstanceRequestTimer(id);
+      next[id] = { ...request, status: "unconfirmed", cause };
+      changed = true;
+    }
+    return changed ? { codexInstanceRequests: next } : {};
+  });
+}
+
+/** Apply a `codex_instance_receipt`. It answers this page's own request once:
+ *  a late one still settles a change reported as not confirmed. */
+function applyCodexInstanceReceipt(data: Record<string, unknown>, set: StoreSet, get: () => AppState) {
+  const requestId = data.request_id;
+  if (typeof requestId !== "string" || typeof data.accepted !== "boolean") return;
+  const request = get().codexInstanceRequests[requestId];
+  if (!request || request.machineId !== data.machine_id) return;
+  if (request.status !== "pending" && request.status !== "unconfirmed") return;
+  clearCodexInstanceRequestTimer(requestId);
+  const settled: CodexInstanceRequest = {
+    ...request,
+    status: data.accepted ? "accepted" : "refused",
+    cause: undefined,
+    reason: !data.accepted && typeof data.reason === "string" && data.reason.trim() ? data.reason : undefined,
+    instanceId: typeof data.instance_id === "string" ? data.instance_id : request.instanceId,
+    revisionAtAnswer: codexMachineView(get().codexInstances, request.machineId)?.revision,
+  };
+  set((state) => state.codexInstanceRequests[requestId]
+    ? { codexInstanceRequests: { ...state.codexInstanceRequests, [requestId]: settled } }
+    : {});
+}
+
+/**
+ * The session list does not say which Codex instance a tab runs on, and
+ * without it a tab on a named instance would be shown the limits of the
+ * machine's Default login. Fill it in from the roster, for a session whose
+ * roster this page holds.
+ */
+function withRosterCodexInstances(
+  state: Pick<AppState, "sessionId" | "paneConfigs" | "paneListReceived" | "sessionCache">,
+  sessionId: string,
+  panes: SessionPaneSummary[] | undefined,
+): SessionPaneSummary[] | undefined {
+  if (!panes?.some((pane) => pane.provider === "codex" && pane.codex_instance === undefined)) return panes;
+  const roster = state.sessionId === sessionId && state.paneListReceived
+    ? state.paneConfigs
+    : state.sessionCache.get(sessionId)?.paneConfigs;
+  if (!roster?.some((pane) => pane.codex_instance)) return panes;
+  return panes.map((pane) => {
+    if (pane.provider !== "codex" || pane.codex_instance !== undefined) return pane;
+    const listed = roster.find((candidate) => candidate.pane_id === pane.pane_id && candidate.provider === "codex");
+    return listed?.codex_instance ? { ...pane, codex_instance: listed.codex_instance } : pane;
+  });
+}
+
 /** Where this browser tab keeps its launches across a reload. Per tab, like
  *  the connection that is the only one ever told a launch's outcome, with one
  *  exception: a browser copies a tab's session storage into a duplicate of
@@ -1937,6 +2094,16 @@ function newTabRefusal(
   if (policy.projectSuspended) {
     return "This project is suspended by a cluster administrator.";
   }
+  if (spec.codexInstance) {
+    if (typedProvider !== "codex" || kind !== "terminal") {
+      return "Only a Codex terminal tab can run on a named Codex login.";
+    }
+    // An older server ignores the choice and would start the tab on the
+    // machine owner's login.
+    if (!state.negotiatedCapabilities.has(CODEX_INSTANCES_CAPABILITY)) {
+      return "Choosing a Codex login needs a newer APAS server.";
+    }
+  }
   // `managed` and the policy's `teamAvailable` are leftovers of the removed
   // team mode: neither refuses nor permits anything.
   if (kind === "agent") {
@@ -1989,6 +2156,7 @@ function sendAddPane(
       kind,
       machine_id: correlated ? machineId || undefined : undefined,
       request_id: addRequestId,
+      codex_instance: spec.codexInstance || undefined,
     }));
   } catch {
     return { success: false, error: "The new tab could not be sent. Try again." };
@@ -2193,6 +2361,8 @@ export const useStore = create<AppState>((set, get) => ({
   autopilotRequests: {},
   projectAutopilotPrompts: {},
   autopilotPromptRequests: {},
+  codexInstances: {},
+  codexInstanceRequests: {},
   messages: [],
   hasMoreMessages: false,
   isLoadingMore: false,
@@ -2249,7 +2419,10 @@ export const useStore = create<AppState>((set, get) => ({
     localStorage.setItem("apas_user_id", userId);
     localStorage.setItem("apas_user_email", userEmail);
     localStorage.setItem("apas_account_status", accountStatus);
-    set({ token, userId, userEmail, accountStatus, isAuthenticated: true });
+    set((state) => ({
+      token, userId, userEmail, accountStatus, isAuthenticated: true,
+      ...(state.userId === userId ? {} : withoutCodexInstances(state)),
+    }));
   },
 
   setUserEmail: (userEmail: string) => {
@@ -2319,6 +2492,7 @@ export const useStore = create<AppState>((set, get) => ({
       autopilotRequests: withoutAutopilotRequests(get().autopilotRequests, () => true),
       projectAutopilotPrompts: {},
       autopilotPromptRequests: withoutAutopilotPromptRequests(get().autopilotPromptRequests, () => true),
+      ...withoutCodexInstances(get()),
       workingPanesBySession: new Map(),
       machines: [],
       machineListReceived: false,
@@ -2411,6 +2585,7 @@ export const useStore = create<AppState>((set, get) => ({
           TAB_AUTOPILOT_CAPABILITY,
           PROJECT_AUTOPILOT_PROMPTS_CAPABILITY,
           PROJECT_OPEN_STATE_CAPABILITY,
+          CODEX_INSTANCES_CAPABILITY,
         ],
         client_kind: "web",
         app_version: process.env.NEXT_PUBLIC_WEB_UI_VERSION || "development",
@@ -2430,9 +2605,17 @@ export const useStore = create<AppState>((set, get) => ({
           }
           return;
         }
+        // A socket this page has replaced, or closed at a sign-out, may
+        // belong to another account.
+        if (typeof data.type === "string" && data.type.startsWith("codex_instance")
+          && (generation !== wsGeneration || get().ws !== ws)) {
+          return;
+        }
         handleServerMessage(data, set, get);
       } catch (e) {
-        console.error("Failed to parse message:", e);
+        // A JSON error quotes the text it stopped at, which can be a name, an
+        // email or a one-time code.
+        console.error("Failed to parse message:", e instanceof SyntaxError ? "not valid JSON" : e);
       }
     };
 
@@ -2480,6 +2663,9 @@ export const useStore = create<AppState>((set, get) => ({
       markAutopilotPromptRequestsUnconfirmed(set, "connection", (request) =>
         request.status === "pending"
           && (autopilotPromptRequestGenerations.get(request.requestId) ?? 0) <= generation);
+      // The machine may already have made a change to its Codex instances.
+      markCodexInstanceRequestsUnconfirmed(set, "connection", (request) =>
+        (codexInstanceRequestGenerations.get(request.requestId) ?? 0) <= generation);
       // New-tab answers go only to the connection that asked, so any still
       // outstanding on this socket are lost. Report them; never resend.
       markAddPaneRequestsUnconfirmed(set, get, (_request, sentOn) =>
@@ -2579,6 +2765,7 @@ export const useStore = create<AppState>((set, get) => ({
       sessionInstances: {},
       projectOpenStates: {},
       addPaneRequests: withoutAddPaneRequests(get().addPaneRequests, () => true),
+      ...withoutCodexInstances(get()),
       machines: [],
       machineListReceived: false,
       paneModes: {},
@@ -3806,6 +3993,8 @@ export const useStore = create<AppState>((set, get) => ({
     kind: PaneKind = "agent",
     /** Machine whose instance runs the tab; absent = the primary. */
     machineId?: string,
+    /** The named Codex instance the tab runs on; absent = Default. */
+    codexInstance?: string,
   ) => {
     const state = get();
     const { ws, sessionId } = state;
@@ -3825,6 +4014,7 @@ export const useStore = create<AppState>((set, get) => ({
       initialRole,
       managed,
       kind,
+      codexInstance,
     };
     const refusal = newTabRefusal(state, sessionId, spec, machineId);
     if (refusal) return { success: false, error: refusal };
@@ -4327,6 +4517,65 @@ export const useStore = create<AppState>((set, get) => ({
     (timer as unknown as { unref?: () => void }).unref?.();
     autopilotPromptRequestTimers.set(requestId, timer);
     return { success: true, requestId };
+  },
+
+  changeCodexInstance: (machineId, sessionId, action) => {
+    const state = get();
+    if (!state.negotiatedCapabilities.has(CODEX_INSTANCES_CAPABILITY)) {
+      return { success: false, error: "This APAS server does not support named Codex logins." };
+    }
+    let checked = action;
+    if (action.type === "add" || action.type === "rename") {
+      const { name, error } = normalizeCodexInstanceName(action.name);
+      if (error !== undefined) return { success: false, error };
+      checked = { ...action, name };
+    }
+    const { ws } = state;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return { success: false, error: NOTHING_SENT_TEXT };
+    }
+    const requestId = generateId();
+    try {
+      ws.send(JSON.stringify({
+        type: "change_codex_instance",
+        machine_id: machineId,
+        session_id: sessionId || undefined,
+        request_id: requestId,
+        action: checked,
+      }));
+    } catch {
+      return { success: false, error: "The change could not be sent. Try again." };
+    }
+    set((current) => ({
+      codexInstanceRequests: {
+        ...current.codexInstanceRequests,
+        [requestId]: {
+          requestId,
+          machineId,
+          action: checked,
+          status: "pending",
+          instanceId: "instance_id" in checked && typeof checked.instance_id === "string" ? checked.instance_id : undefined,
+          sentAt: Date.now(),
+        },
+      },
+    }));
+    codexInstanceRequestGenerations.set(requestId, wsGeneration);
+    const timer = setTimeout(() => {
+      codexInstanceRequestTimers.delete(requestId);
+      markCodexInstanceRequestsUnconfirmed(set, "timeout", (request) => request.requestId === requestId);
+    }, CODEX_INSTANCE_RECEIPT_TIMEOUT_MS);
+    // Node-based component tests should not stay alive solely for this UI timer.
+    (timer as unknown as { unref?: () => void }).unref?.();
+    codexInstanceRequestTimers.set(requestId, timer);
+    return { success: true, requestId };
+  },
+
+  dismissCodexInstanceRequest: (requestId) => {
+    set((state) => {
+      const codexInstanceRequests = withoutCodexInstanceRequests(state.codexInstanceRequests, (request) =>
+        request.requestId === requestId && request.status !== "pending");
+      return codexInstanceRequests === state.codexInstanceRequests ? {} : { codexInstanceRequests };
+    });
   },
 
   reorderPanes: (paneIds: number[]) => {
@@ -5399,6 +5648,12 @@ export function handleServerMessage(
       break;
     }
     case "authenticated":
+      // The server sends this connection the views it may have: one left from
+      // the last connection may be of a machine whose access has ended since,
+      // which nothing would say. Another account starts with nothing.
+      set((state) => state.userId === data.user_id
+        ? { codexInstances: {} }
+        : withoutCodexInstances(state));
       set({
         connected: true,
         isAuthenticated: true,
@@ -5598,6 +5853,7 @@ export function handleServerMessage(
         userEmail: null,
         accountStatus: null,
         serverVersion: null,
+        ...withoutCodexInstances(get()),
       });
       break;
 
@@ -5955,6 +6211,28 @@ export function handleServerMessage(
       }));
       break;
     }
+
+    case "codex_instances": {
+      // The server sends it only to a viewer that negotiated Codex instances.
+      if (!get().negotiatedCapabilities.has(CODEX_INSTANCES_CAPABILITY)) break;
+      const reported = parseCodexInstancesFrame(data);
+      if (!reported) break;
+      const { machineId, entry } = reported;
+      codexInstancesRevision += 1;
+      const revision = codexInstancesRevision;
+      // Each frame is the whole view: nothing of the last one survives it.
+      set((state) => ({
+        codexInstances: {
+          ...state.codexInstances,
+          [machineId]: entry.accessible ? { ...entry, revision } : entry,
+        },
+      }));
+      break;
+    }
+
+    case "codex_instance_receipt":
+      applyCodexInstanceReceipt(data, set, get);
+      break;
 
     case "pane_autopilot_state": {
       const reported = parsePaneAutopilotFrame(data);
@@ -6537,6 +6815,9 @@ export function handleServerMessage(
       }));
 
       set((state) => {
+        for (const session of parsedSessions) {
+          session.panes = withRosterCodexInstances(state, session.id, session.panes);
+        }
         const workingPanesBySession = new Map(state.workingPanesBySession);
         for (const session of parsedSessions) {
           if (session.panes) {
@@ -7456,48 +7737,7 @@ export function handleServerMessage(
           console.warn("Usage limits missing provider; inferred provider:", provider, data);
         }
 
-        const toWindow = (raw: unknown) => {
-          if (!raw || typeof raw !== "object") return undefined;
-          const window = raw as Record<string, unknown>;
-          const utilization = typeof window.utilization === "number" ? window.utilization : undefined;
-          if (utilization === undefined) return undefined;
-          const resetRaw =
-            window.resets_at ??
-            window.reset_at ??
-            window.resetsAt ??
-            window.resetAt;
-          return {
-            utilization,
-            resetsAt: typeof resetRaw === "string" ? resetRaw : undefined,
-          };
-        };
-
-        const toUsageLimited = (raw: unknown): UsageLimitedStatus | undefined => {
-          if (!raw || typeof raw !== "object") return undefined;
-          const limited = raw as Record<string, unknown>;
-          if (typeof limited.window !== "string" || !limited.window.trim()) return undefined;
-          const resetRaw =
-            limited.resets_at ??
-            limited.reset_at ??
-            limited.resetsAt ??
-            limited.resetAt;
-          return {
-            window: limited.window,
-            resetsAt: typeof resetRaw === "string" ? resetRaw : undefined,
-            model: typeof limited.model === "string" && limited.model.trim()
-              ? limited.model
-              : undefined,
-          };
-        };
-
-        const parsedLimits: UsageLimits = {
-          fiveHour: toWindow(limits.five_hour ?? limits.fiveHour),
-          sevenDay: toWindow(limits.seven_day ?? limits.sevenDay),
-          fetchedAt:
-            (typeof limits.fetched_at === "string" ? limits.fetched_at : undefined) ??
-            (typeof limits.fetchedAt === "string" ? limits.fetchedAt : undefined),
-          usageLimited: toUsageLimited(limits.usage_limited ?? limits.usageLimited),
-        };
+        const parsedLimits = parseUsageLimits(limits);
         set((state) => {
           const newMap = new Map(state.usageLimits);
           const existing = newMap.get(cliClientId) ?? {};
