@@ -22,6 +22,9 @@ export function ResourceUseRollup() {
   const providers = useMemo(() => {
     const set = new Set<SupportedProvider>();
     for (const p of paneConfigs) {
+      // The limits here are the machine's own Codex login. A tab on a named
+      // login spends another one, which its own toolbar shows.
+      if (p.provider === "codex" && p.codex_instance) continue;
       // Retired providers cannot run, so they have no limits to show. A
       // saved Pi tab stays listed among the tabs and adds no card here.
       if (p.provider !== "minimax" && p.provider !== "glm" && p.provider !== "pi") {

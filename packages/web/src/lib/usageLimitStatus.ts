@@ -140,9 +140,10 @@ export function tabUsageLimits(
 
 /**
  * Resolve one pane's provider availability without conflating it with work.
- * A live per-client usage payload wins over the session-list snapshot; shared
- * viewers may have only the privacy-preserving snapshot. For a tab on a named
- * Codex instance neither is its login's: only `codexInstances` answers.
+ * A live usage payload wins over the session-list snapshot; shared viewers may
+ * have only the privacy-preserving snapshot. For a tab on a named Codex
+ * instance the live numbers come with its machine's view: the client's are
+ * those of the machine's Default login. Its snapshot is that instance's own.
  */
 export function paneUsageLimit(
   session: Pick<SessionInfo, "cliClientId">,
@@ -152,12 +153,12 @@ export function paneUsageLimit(
   codexInstances: CodexInstancesByMachine = {},
 ): UsageLimitedStatus | null {
   const provider = paneUsageProvider(pane);
-  if (provider === "codex" && pane.codex_instance) {
-    return activePaneUsageLimit(tabUsageLimits(pane, provider, undefined, codexInstances), pane, nowMs);
-  }
-  const liveLimits = session.cliClientId && provider
-    ? usageLimits.get(session.cliClientId)?.[provider]
-    : undefined;
+  const liveLimits = tabUsageLimits(
+    pane,
+    provider,
+    session.cliClientId ? usageLimits.get(session.cliClientId) : undefined,
+    codexInstances,
+  );
 
   if (liveLimits) return activePaneUsageLimit(liveLimits, pane, nowMs);
 
